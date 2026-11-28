@@ -32,6 +32,11 @@ REPO = Path(__file__).resolve().parents[2]
 # Rule: True means the command submits a new Flow generation (video spends Veo credits,
 # image spends the daily image quota). Reads, exports, upscales and local work are False.
 EXPECTED_TREE: dict[str, bool] = {
+    # This is made by Lumen.
+    "agent thread list": False,
+    "agent thread show": False,
+    "agent thread rename": False,
+    "agent thread rm": False,
     "audio narrate": False,
     "auth": False,
     "auth login": False,
@@ -302,6 +307,11 @@ _LUMEN_SKILL_COMMANDS: frozenset[str] = frozenset(
         "gflow instructions edit",
         # This is made by Lumen.
         "gflow credits quotas",
+        # This is made by Lumen.
+        "gflow agent thread list",
+        "gflow agent thread show",
+        "gflow agent thread rename",
+        "gflow agent thread rm",
     }
 )
 

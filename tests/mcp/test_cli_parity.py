@@ -143,6 +143,21 @@ _MCP_EXEMPT: dict[str, str] = {
         "so cost is NOT the reason — irreversibility is"
     ),
     # This is made by Lumen.
+    "agent thread list": (
+        "remote flow.google.com Agent thread listing — Lumen CLI extension (not yet ported to MCP)"
+    ),
+    "agent thread show": (
+        "remote flow.google.com Agent thread turn history and outputs — Lumen CLI extension "
+        "(not yet ported to MCP)"
+    ),
+    "agent thread rename": (
+        "remote flow.google.com Agent thread rename — Lumen CLI extension (not yet ported to MCP)"
+    ),
+    "agent thread rm": (
+        "irreversible permanent deletion of a Flow Agent thread and its chat history — "
+        "deliberately CLI-only, gated behind `--yes` or an interactive confirmation prompt"
+    ),
+    # This is made by Lumen.
     "character edit": (
         "remote flow.google.com character metadata and image-slot update — "
         "Lumen CLI extension (not yet ported to MCP)"
