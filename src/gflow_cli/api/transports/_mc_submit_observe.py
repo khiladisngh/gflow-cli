@@ -1428,19 +1428,32 @@ async def read_project_listing(page: Page, project_id: str, *, budget_s: float) 
     Module-level since #1354: the agent-only composer reads it too.
 
     A second tab, because the generating page must not navigate mid-generation, and
-    its own first-load listing was not observed to answer (spike 2026-10-27)."""
+    its own first-load listing was not observed to answer (spike 2026-10-27).
+
+    The reply is fetched through a route, not read off the response event. Measured
+    2026-11-24 on a project of about 2,400 items: the listing answers in 3 s with HTTP
+    200, but its body is larger than the browser keeps for the inspector, so
+    ``response.text()`` fails ("Request content was evicted from inspector cache") and
+    the read looked unanswered for the whole budget, every time."""
     got: asyncio.Future[Any] = asyncio.get_running_loop().create_future()
 
-    async def on_response(response: Any) -> None:
-        if got.done() or LISTING_RPC not in str(getattr(response, "url", "")):
-            return
+    async def on_route(route: Any) -> None:
         try:
+            # What is left of the budget: 1 ms at least, as 0 would wait without limit.
+            left_ms = max(1.0, (end - time.monotonic()) * 1000)
+            response = await route.fetch(timeout=left_ms)
             text = await response.text()
         except Exception:  # noqa: BLE001 - a lost body leaves the fallback empty
+            with contextlib.suppress(Exception):
+                await route.continue_()
             return
+        log.info("migrated.listing_read", chars=len(text))
         for rid, payload in parse_frames(text):
             if rid == LISTING_RPC and not got.done():
                 got.set_result(payload)
+        # The body is read; the tab only needs an answer, so a failed fulfil loses nothing.
+        with contextlib.suppress(Exception):
+            await route.fulfill(response=response)
 
     from gflow_cli.api._engine import retryable_engine_errors  # noqa: PLC0415 - as _common
 
@@ -1451,7 +1464,7 @@ async def read_project_listing(page: Page, project_id: str, *, budget_s: float) 
     tab: Page | None = None
     try:
         tab = await page.context.new_page()
-        tab.on("response", on_response)
+        await tab.route(lambda url: LISTING_RPC in url, on_route)
         await tab.goto(
             MIGRATED_PROJECT_URL.format(project_id=project_id),
             wait_until="domcontentloaded",
@@ -1467,5 +1480,7 @@ async def read_project_listing(page: Page, project_id: str, *, budget_s: float) 
         return None
     finally:
         if tab is not None:
+            with contextlib.suppress(*engine_errors):
+                await tab.unroute_all(behavior="ignoreErrors")
             with contextlib.suppress(*engine_errors):
                 await tab.close()
