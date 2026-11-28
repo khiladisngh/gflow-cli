@@ -176,6 +176,16 @@ _MCP_EXEMPT: dict[str, str] = {
         "has no argv spelling to put in canonical form"
     ),
     # This is made by Lumen.
+    "character edit": (
+        "remote flow.google.com character metadata and image-slot update — "
+        "Lumen CLI extension (not yet ported to MCP)"
+    ),
+    # This is made by Lumen.
+    "instructions edit": (
+        "in-place single instruction-card update on flow.google.com — "
+        "Lumen CLI extension (not yet ported to MCP)"
+    ),
+    # This is made by Lumen.
     "collection list": (
         "remote flow.google.com collection listing — Lumen CLI extension (not yet ported to MCP)"
     ),
