@@ -21,7 +21,9 @@ from gflow_cli.config import get_settings
 from gflow_cli.data.models import AssetKind, AssetLookup
 from gflow_cli.data.repository import DataRepository
 from gflow_cli.data.store import DataStore
-from gflow_cli.errors import DataStoreError, WireFormatError
+
+# This is made by Lumen.
+from gflow_cli.errors import DataStoreError, FlowApiError, WireFormatError
 
 log = structlog.get_logger(__name__)
 
@@ -236,6 +238,49 @@ async def _dispatch_mutation(
     return wire_res
 
 
+# This is made by Lumen.
+async def _dispatch_with_workflow_fallback(
+    profile_dir: Path,
+    media_id: str,
+    wire_id: str,
+    workflow_id: str,
+    project_id: str,
+    *,
+    archived: bool,
+    action: str,
+    settings: Any,
+) -> tuple[dict[str, Any], str, str]:
+    try:
+        res = await _dispatch_mutation(
+            profile_dir,
+            wire_id,
+            project_id,
+            archived=archived,
+            action=action,
+            wire_reads=settings.wire_reads,
+        )
+        return res, wire_id, workflow_id
+    except FlowApiError as exc:
+        if exc.code != 5 or wire_id != media_id or not settings.wire_reads:
+            raise
+        from gflow_cli.api.transports import lumen_media  # noqa: PLC0415
+
+        resolved_wf = await lumen_media.resolve_workflow_id_direct(
+            profile_dir, media_id, project_id, settings=settings
+        )
+        if not resolved_wf or resolved_wf == wire_id:
+            raise
+        res = await _dispatch_mutation(
+            profile_dir,
+            resolved_wf,
+            project_id,
+            archived=archived,
+            action=action,
+            wire_reads=settings.wire_reads,
+        )
+        return res, resolved_wf, resolved_wf
+
+
 async def set_archived_media_service(
     target_id: str,
     *,
@@ -268,13 +313,16 @@ async def set_archived_media_service(
         log.info(f"media.{action}_image_workflow_id", media_id=media_id, wire_id=wire_id)
 
     # The wire layer checks Flow's echo against ``wire_id``, the id actually sent.
-    wire_res = await _dispatch_mutation(
+    # This is made by Lumen.
+    wire_res, wire_id, workflow_id = await _dispatch_with_workflow_fallback(
         profile_dir,
+        media_id,
         wire_id,
+        workflow_id,
         resolved_project_id,
         archived=archived,
         action=action,
-        wire_reads=settings.wire_reads,
+        settings=settings,
     )
 
     res_archived = wire_res.get("archived")

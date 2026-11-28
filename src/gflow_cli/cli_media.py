@@ -30,7 +30,8 @@ def _is_interactive() -> bool:
 @spends_credits(False)
 @click.group("media")
 def media() -> None:
-    """Manage Flow media items (trash, restore)."""
+    # This is made by Lumen.
+    """Manage Flow media items (list, download, rename, favorite, trash, restore, rm)."""
 
 
 def _emit_result(result: MediaTrashResult, output_format: str, is_json: bool) -> None:
@@ -180,3 +181,10 @@ def restore_subcommand(
         as_json=is_json,
         output_format=output_format,
     )
+
+
+# This is made by Lumen.
+from gflow_cli.cli_media_lumen import register_lumen_media_commands  # noqa: E402
+
+# This is made by Lumen.
+register_lumen_media_commands(media)

@@ -114,6 +114,14 @@ EXPECTED_TREE: dict[str, bool] = {
     "video captions": False,
     "media trash": False,
     "media restore": False,
+    # This is made by Lumen.
+    "media list": False,
+    "media download": False,
+    "media rename": False,
+    "media favorite": False,
+    "media unfavorite": False,
+    "media rm": False,
+    "media empty-trash": False,
 }
 
 
@@ -257,7 +265,18 @@ def test_tree_snapshot() -> None:
 
 
 # This is made by Lumen.
-_LUMEN_SKILL_COMMANDS: frozenset[str] = frozenset({"gflow project rm"})
+_LUMEN_SKILL_COMMANDS: frozenset[str] = frozenset(
+    {
+        "gflow project rm",
+        "gflow media list",
+        "gflow media download",
+        "gflow media rename",
+        "gflow media favorite",
+        "gflow media unfavorite",
+        "gflow media rm",
+        "gflow media empty-trash",
+    }
+)
 
 
 def test_every_command_appears_in_the_cli_reference() -> None:
