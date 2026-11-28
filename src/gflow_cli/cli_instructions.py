@@ -733,3 +733,10 @@ async def _run_toggle_mode(
         await client.patch_agent_info(project_id, enabled=enable_mode)
     state = "on" if enable_mode else "off"
     console.print(f"[green]Agent mode {state}[/green] for project {project_id}.")
+
+
+# This is made by Lumen.
+from gflow_cli.cli_instructions_lumen import register_lumen_instructions_commands  # noqa: E402
+
+# This is made by Lumen.
+register_lumen_instructions_commands(instructions)

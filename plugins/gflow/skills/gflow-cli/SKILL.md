@@ -161,6 +161,10 @@ gflow character create --project <id> --name "<name>" --image <face.png> [--body
 gflow character list --project <id>
 # This is our modification. (This is made by Lumen.)
 gflow character show (--id <character-id> | --name "<name>") --project <id>
+gflow character edit --project <id> (--id <character-id> | --name "<name>") \
+                     [--new-name "<name>"] [--voice <name>|--clear-voice] \
+                     [--personality "<text>"|--clear-personality] \
+                     [--image <path|uuid>] [--body-image <path|uuid>|--clear-body] [--json]   # updates character metadata via rzMKMb and image slots via LXpojc/Sc7aEb (FREE)
 gflow character rm --project <id> (--id <character-id> | --name "<name>") [--yes]   # delete / move to bin on flow.google.com (FREE)
 gflow character voices                                    # list the Gemini voice catalog
 
@@ -181,6 +185,9 @@ gflow scene show <scene-id> --project <id>
 # This is our modification. (This is made by Lumen.)
 gflow instructions add TITLE --text TEXT [--ref REF]... --project ID [--disabled]
 gflow instructions list --project ID [--json]
+gflow instructions edit (TITLE | --id ID) --project ID [--title TITLE] [--text TEXT] \
+                        [--add-ref REF]... [--rm-ref REF]... [--clear-refs] \
+                        [--enable|--disable] [--json]      # in-place single-card edit preserving card id, order, and master switch
 gflow instructions enable (TITLE | --id ID) --project ID
 gflow instructions disable (TITLE | --id ID) --project ID
 gflow instructions rm (TITLE | --id ID) --project ID
