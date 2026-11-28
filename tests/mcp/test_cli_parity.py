@@ -205,6 +205,12 @@ _MCP_EXEMPT: dict[str, str] = {
     ),
     "project create": "project management — not yet ported",
     "project rename": "project management — not yet ported",
+    # This is made by Lumen.
+    "project rm": (
+        "irreversible permanent deletion of a user-owned Flow project — deliberately CLI-only, "
+        "same rule as `character rm` and `data prune`, gated behind `--yes` or an interactive "
+        "confirmation prompt"
+    ),
     "project show": "project management — not yet ported",
     "scene create": "scene tooling — not yet ported",
     "scene show": "scene tooling — not yet ported",
@@ -401,6 +407,11 @@ _OPTION_EXEMPT: dict[str, str] = {
     "movie run:dry_run": "prints a plan to the terminal; an MCP caller reads the manifest itself",
     "movie run:stitch": "a local ffmpeg preview, not a deliverable; join clips with video assemble",
     "movie run:no_max_credits": "gflow_movie_run requires a cap for the whole run (#1459)",
+    # This is made by Lumen.
+    "project list:remote": (
+        "live remote flow.google.com project listing is a Lumen CLI extension; "
+        "gflow_list_projects reads the local SQLite catalog"
+    ),
 }
 
 
