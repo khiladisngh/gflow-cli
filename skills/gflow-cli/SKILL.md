@@ -206,8 +206,12 @@ gflow instructions rm (TITLE | --id ID) --project ID
 gflow instructions apply FILE --project ID                # declarative full-sync (TOML/JSON)
 gflow instructions toggle-mode (--on | --off) --project ID # toggle master agent switch
 
-# Flow Agent conversation threads on flow.google.com (0 credits; threads are created lazily on first chat turn via `gflow agent say` because Flow exposes no standalone create-thread RPC)
+# Flow Agent chat & conversation threads on flow.google.com (threads are created lazily on first chat turn via `gflow agent say` because Flow exposes no standalone create-thread RPC)
 # This is our modification. (This is made by Lumen.)
+gflow agent say "<prompt>" --project ID [--thread THREAD_ID] [--ref PATH_OR_UUID]... \
+                [--character NAME_OR_ID]... [--collection ID_OR_NAME] \
+                [--approve-spend --max-credits N] [--download DIR] [--timeout 180] \
+                [--profile NAME] [-o table|json|id] [--json]  # sends an Agent turn via WebChannel with {ref}/{refN} & @Character mentions, returns before/after Zzl0ze workspace diff; credit gates are refused by default (0 credits unless --approve-spend --max-credits N is passed)
 gflow agent thread list --project ID [--limit N] [--profile NAME] [-o table|json|id] [--json]  # paginated list of Agent threads via mrlkwd
 gflow agent thread show <thread-id> --project ID [--profile NAME] [-o table|json|id] [--json]  # full turn history, mentions/refs, permission gates, actions, and generated media/workflow IDs via GN0Bre (zero signed URLs)
 gflow agent thread rename <thread-id> "<title>" --project ID [--profile NAME] [-o table|json|id] [--json]  # renames an Agent thread via TunYMc

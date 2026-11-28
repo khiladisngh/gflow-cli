@@ -445,3 +445,9 @@ def rm_subcommand(
         as_json=is_json,
         output_format=output_format,
     )
+
+
+# This is made by Lumen.
+from gflow_cli.cli_agent_chat import say_command as _say_command  # noqa: E402
+
+agent.add_command(_say_command, name="say")
