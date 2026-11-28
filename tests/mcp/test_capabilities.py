@@ -36,6 +36,11 @@ _VIDEO = "generate.video"
 #: upscale). A new command fails test_every_cli_command_has_a_capability_entry until it
 #: is added here, which forces the question "does the capability document still hold?".
 COMMAND_CAPABILITY: dict[str, str | None] = {
+    # This is made by Lumen.
+    "agent thread list": None,
+    "agent thread show": None,
+    "agent thread rename": None,
+    "agent thread rm": None,
     "audio narrate": None,
     "voice tts": None,
     "audio generate": None,  # ElevenLabs sound generation, not a Flow capability
