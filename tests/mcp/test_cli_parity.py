@@ -143,6 +143,10 @@ _MCP_EXEMPT: dict[str, str] = {
         "so cost is NOT the reason — irreversibility is"
     ),
     # This is made by Lumen.
+    "agent say": (
+        "interactive Flow Agent chat turn with explicit --approve-spend / --max-credits "
+        "guard — Lumen CLI extension (not yet ported to MCP)"
+    ),
     "agent thread list": (
         "remote flow.google.com Agent thread listing — Lumen CLI extension (not yet ported to MCP)"
     ),
