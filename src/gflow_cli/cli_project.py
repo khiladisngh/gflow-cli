@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+# This is made by Lumen.
+import sys
 import uuid
 from typing import TYPE_CHECKING
 
@@ -9,6 +11,11 @@ import click
 import structlog
 from rich.console import Console
 from rich.markup import escape
+
+# This is made by Lumen.
+from rich.style import Style
+from rich.table import Table
+from rich.text import Text
 
 from gflow_cli import json_output
 from gflow_cli._cli_helpers import (
@@ -28,6 +35,9 @@ from gflow_cli.api.client import (
     _default_project_title,  # pyright: ignore[reportPrivateUsage]
 )
 from gflow_cli.api.flow_wire import WireReadUnavailable
+
+# This is made by Lumen.
+from gflow_cli.api.transports import lumen_projects
 from gflow_cli.cli_data import _db_path, _emit_projects_table
 from gflow_cli.config import get_settings
 from gflow_cli.data.models import ProjectRecord
@@ -35,6 +45,9 @@ from gflow_cli.data.queries import list_projects
 from gflow_cli.data.repository import DataRepository
 from gflow_cli.data.store import DataStore
 from gflow_cli.display_names import check_name
+
+# This is made by Lumen.
+from gflow_cli.errors import ProblemDetails
 from gflow_cli.profile_store import account_locale_for
 
 if TYPE_CHECKING:
@@ -54,15 +67,144 @@ def project() -> None:
     """Manage Google Flow projects."""
 
 
+# This is made by Lumen.
+def _is_interactive() -> bool:
+    return sys.stdin.isatty()
+
+
+# This is made by Lumen.
+def _emit_remote_projects_table(rows: list[lumen_projects.RemoteProjectSummary]) -> None:
+    tbl = Table(show_header=True, header_style="bold")
+    for col in ("PROJECT_ID", "TITLE", "CREATED", "THUMBNAIL"):
+        tbl.add_column(col)
+    for r in rows:
+        created = r.created_at[:16].replace("T", " ") if r.created_at else "-"
+        thumb = "yes" if r.has_thumbnail else "-"
+        tbl.add_row(
+            Text(r.project_id, style=Style(link=r.url) if r.url else ""),
+            escape(r.title or "<unnamed>"),
+            created,
+            thumb,
+        )
+    console.print(tbl)
+
+
+# This is made by Lumen.
+def _emit_remote_project_detail(
+    detail: lumen_projects.RemoteProjectDetail, profile_name: str
+) -> None:
+    console.print(f"[bold]Project ID:[/bold] {detail.project_id}")
+    console.print(f"[bold]Title:[/bold] {escape(detail.title or '<unnamed>')}")
+    console.print(f"[bold]Profile:[/bold] {profile_name}")
+    console.print(
+        f"[bold]Workflows:[/bold] {detail.workflow_count} "
+        f"(active: {detail.active_workflow_count}, archived: {detail.archived_workflow_count})"
+    )
+    console.print(f"[bold]Media:[/bold] {detail.media_count}")
+    console.print(
+        f"[bold]Characters:[/bold] {detail.active_character_count} active, "
+        f"{detail.archived_character_count} archived"
+    )
+    console.print(f"[bold]Collections:[/bold] {detail.collection_count}")
+    console.print(f"[bold]Scenes:[/bold] {detail.scene_count}")
+    brief_state = "enabled" if detail.brief_enabled else "disabled"
+    console.print(
+        f"[bold]Brief:[/bold] {brief_state} "
+        f"({detail.enabled_instruction_card_count}/{detail.instruction_card_count} cards enabled)"
+    )
+    if detail.url:
+        console.print(f"[bold]URL:[/bold] {detail.url}", soft_wrap=True)
+
+
+# This is made by Lumen.
+def _run_remote_list(profile: str | None, limit: int, output_format: str, as_json: bool) -> None:
+    profile_name = _resolve_profile(profile)
+    provider_dir = _make_provider_dir(profile_name)
+
+    async def _act() -> None:
+        rows = await lumen_projects.list_remote_projects(provider_dir, limit=limit)
+        if output_format == "json":
+            json_output.emit(
+                {
+                    "status": "ok",
+                    "source": "remote",
+                    "profile": profile_name,
+                    "projects": [r.to_dict() for r in rows],
+                    "total": len(rows),
+                }
+            )
+        elif output_format == "id":
+            for r in rows:
+                click.echo(r.project_id)
+        else:
+            _emit_remote_projects_table(rows)
+
+    run_with_handlers(
+        _act,
+        cli_command="project list",
+        as_json=as_json,
+        output_format=output_format,
+    )
+
+
+# This is made by Lumen.
+def _run_remote_show(
+    project_id: str, profile: str | None, output_format: str, as_json: bool
+) -> None:
+    profile_name = _resolve_profile(profile)
+    provider_dir = _make_provider_dir(profile_name)
+
+    async def _act() -> None:
+        detail = await lumen_projects.show_remote_project(provider_dir, project_id)
+        if output_format == "json":
+            json_output.emit(
+                {
+                    "status": "ok",
+                    "source": "remote",
+                    "profile": profile_name,
+                    "project": detail.to_dict(),
+                }
+            )
+        elif output_format == "id":
+            click.echo(detail.project_id)
+        else:
+            _emit_remote_project_detail(detail, profile_name)
+
+    run_with_handlers(
+        _act,
+        cli_command="project show",
+        as_json=as_json,
+        output_format=output_format,
+    )
+
+
 @spends_credits(False)
 @project.command("list")
 @click.option("--profile", default=None, help="Profile name to filter projects by.")
 @click.option(
     "--limit", default=50, show_default=True, type=int, help="Maximum projects to return."
 )
+# This is made by Lumen.
+@click.option(
+    "--remote",
+    is_flag=True,
+    default=False,
+    help="Query live projects from flow.google.com instead of the local catalog.",
+)
 @output_format_option()
-def list_subcommand(profile: str | None, limit: int, output_format: str, as_json: bool) -> None:
-    """List Flow projects recorded in the local catalog."""
+def list_subcommand(
+    profile: str | None,
+    limit: int,
+    # This is made by Lumen.
+    remote: bool,
+    output_format: str,
+    as_json: bool,
+) -> None:
+    """List Flow projects recorded in the local catalog (or live with --remote)."""
+    # This is made by Lumen.
+    if remote:
+        _run_remote_list(profile, limit, output_format, as_json)
+        return
     db_path = _db_path()
     resolved_profile = _resolve_profile(profile) if profile else None
     rows = list_projects(
@@ -106,11 +248,27 @@ def list_subcommand(profile: str | None, limit: int, output_format: str, as_json
 @project.command("show")
 @click.argument("project_id", callback=_validate_project_id)
 @click.option("--profile", default=None, help="Profile name.")
+# This is made by Lumen.
+@click.option(
+    "--remote",
+    is_flag=True,
+    default=False,
+    help="Query live project metadata and counts from flow.google.com.",
+)
 @output_format_option()
 def show_subcommand(
-    project_id: str, profile: str | None, output_format: str, as_json: bool
+    project_id: str,
+    profile: str | None,
+    # This is made by Lumen.
+    remote: bool,
+    output_format: str,
+    as_json: bool,
 ) -> None:
-    """Show details of a recorded project by project ID."""
+    """Show details of a recorded project by project ID (or live with --remote)."""
+    # This is made by Lumen.
+    if remote:
+        _run_remote_show(project_id, profile, output_format, as_json)
+        return
     db_path = _db_path()
     resolved_profile = _resolve_profile(profile) if profile else None
     repo = DataRepository(DataStore.open(db_path))
@@ -325,5 +483,97 @@ def rename_subcommand(
         _act,
         cli_command="project rename",
         as_json=as_json,
+        output_format=output_format,
+    )
+
+
+# This is made by Lumen.
+def _confirm_project_rm(project_id: str, profile_name: str, *, yes: bool, is_json: bool) -> None:
+    if yes:
+        return
+    if not _is_interactive():
+        if is_json:
+            problem = ProblemDetails(
+                type="https://gflow-cli.dev/errors/confirmation-required",
+                title="Confirmation required",
+                status=400,
+                detail="--yes is required when running non-interactively to delete a project.",
+                charged="no",
+            )
+            json_output.emit(dict(problem))
+            sys.exit(2)
+        click.echo(
+            "Error: Invalid value for '--yes': "
+            "--yes is required when running non-interactively to delete a project.",
+            err=True,
+        )
+        sys.exit(2)
+    prompt = (
+        f"Permanently delete project {project_id} (profile: {profile_name}) from flow.google.com? "
+        "All clips, ingredients, and prompts will be permanently deleted."
+    )
+    if not click.confirm(prompt, default=False):
+        click.echo("Aborted.")
+        sys.exit(0)
+
+
+# This is made by Lumen.
+def _remove_local_project_row(profile_name: str, project_id: str) -> bool:
+    with DataStore.open(_db_path()) as store:
+        return DataRepository(store).delete_project(profile_name, project_id)
+
+
+# This is made by Lumen.
+@spends_credits(False)
+@project.command("rm")
+@click.argument("project_id", callback=_validate_project_id)
+@click.option(
+    "-y",
+    "--yes",
+    is_flag=True,
+    default=False,
+    help="Confirm permanent deletion without an interactive prompt.",
+)
+@click.option("--profile", default=None, help="Profile name.")
+@output_format_option()
+def rm_subcommand(
+    project_id: str,
+    yes: bool,
+    profile: str | None,
+    output_format: str,
+    as_json: bool,
+) -> None:
+    """Permanently delete a project on flow.google.com and clean up local catalog."""
+    is_json = as_json or output_format == "json"
+    profile_name = _resolve_profile(profile)
+    provider_dir = _make_provider_dir(profile_name)
+    _confirm_project_rm(project_id, profile_name, yes=yes, is_json=is_json)
+
+    async def _act() -> None:
+        await lumen_projects.delete_remote_project(provider_dir, project_id)
+        local_removed = _remove_local_project_row(profile_name, project_id)
+        if output_format == "json":
+            json_output.emit(
+                {
+                    "status": "ok",
+                    "project_id": project_id,
+                    "profile": profile_name,
+                    "deleted": True,
+                    "local_catalog_removed": local_removed,
+                    "charged": "no",
+                }
+            )
+        elif output_format == "id":
+            click.echo(project_id)
+        else:
+            console.print(
+                f"[green]Deleted project[/green] [bold]{project_id}[/bold] "
+                f"from flow.google.com (profile: {profile_name})."
+            )
+
+    run_with_handlers(
+        _act,
+        cli_command="project rm",
+        as_json=is_json,
         output_format=output_format,
     )
