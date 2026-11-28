@@ -129,6 +129,15 @@ gflow media favorite <media-UUID> --project ID [--profile NAME] [--json]        
 gflow media unfavorite <media-UUID> --project ID [--profile NAME] [--json]              # removes favorite mark via mYWVGd (0 credits)
 gflow media rm <media-UUID> --project ID [--yes] [--profile NAME] [--json]              # permanently deletes media item via cz8Z4b (0 credits; --yes required non-interactively)
 gflow media empty-trash --project ID [--yes] [--profile NAME] [--json]                  # permanently deletes all trashed media in project via cz8Z4b (0 credits; --yes required non-interactively)
+# Collections / asset stacks on flow.google.com (0 credits; items belong to at most one collection, so `add` also moves items between collections)
+# This is our modification. (This is made by Lumen.)
+gflow collection list --project ID [--profile NAME] [--json]                                         # lists all collections in project via Zzl0ze
+gflow collection show <collection-id|name> --project ID [--profile NAME] [--json]                    # shows collection metadata + contained media items (no signed URLs)
+gflow collection create "<name>" --project ID [--item <media|wf-id> ...] [--profile NAME] [--json]   # creates collection via Uxbujd (empty or with initial --item IDs via kVdhHf)
+gflow collection rename <collection-id|name> "<new-name>" --project ID [--profile NAME] [--json]     # renames collection via O2COMe
+gflow collection add <collection-id|name> <item-id>... --project ID [--profile NAME] [--json]        # adds or moves items (media or workflow UUIDs) into collection via kVdhHf
+gflow collection remove <collection-id|name> <item-id>... --project ID [--profile NAME] [--json]     # removes items back to root project grid via kVdhHf without deleting media
+gflow collection rm <collection-id|name> --project ID [--delete-items] [--yes] [--profile NAME] [--json]  # deletes collection (ungroups items safely by default; --delete-items permanently deletes media; --yes required non-interactively)
 # `gflow video` has no `batch` subcommand — that stub never worked and was
 # removed. For multi-clip runs, loop `gflow video t2v`/`i2v` from the shell.
 gflow video chain <manifest.jsonl> [--out-dir DIR] [--dry-run] \

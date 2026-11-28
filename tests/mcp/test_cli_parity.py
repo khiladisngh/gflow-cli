@@ -142,6 +142,31 @@ _MCP_EXEMPT: dict[str, str] = {
         "informed consent on the user's behalf (the #481 shape). Note it is FREE, "
         "so cost is NOT the reason — irreversibility is"
     ),
+    # This is made by Lumen.
+    "collection list": (
+        "remote flow.google.com collection listing — Lumen CLI extension (not yet ported to MCP)"
+    ),
+    "collection show": (
+        "remote flow.google.com collection detail — Lumen CLI extension (not yet ported to MCP)"
+    ),
+    "collection create": (
+        "remote flow.google.com collection creation — Lumen CLI extension (not yet ported to MCP)"
+    ),
+    "collection rename": (
+        "remote flow.google.com collection rename — Lumen CLI extension (not yet ported to MCP)"
+    ),
+    "collection add": (
+        "remote flow.google.com collection add/move items — Lumen CLI extension "
+        "(not yet ported to MCP)"
+    ),
+    "collection remove": (
+        "remote flow.google.com collection remove items to root — Lumen CLI extension "
+        "(not yet ported to MCP)"
+    ),
+    "collection rm": (
+        "collection deletion (ungroup or irreversible --delete-items cascade) on flow.google.com — "
+        "deliberately CLI-only, gated behind `--yes` or an interactive confirmation prompt"
+    ),
     # Deferred with a named shape, not a policy exclusion (#861). The consumer that
     # filed #861 IS an agent, so "agents do not need it" would be false. What is true is
     # that documentation is not a tool call: MCP models documents as *resources*, and

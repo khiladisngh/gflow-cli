@@ -32,6 +32,9 @@ from gflow_cli.cli_audio import audio as _audio_group
 from gflow_cli.cli_cancel import cancel as _cancel_command
 from gflow_cli.cli_capabilities import capabilities as _capabilities_command
 from gflow_cli.cli_character import character as _character_group
+
+# This is made by Lumen.
+from gflow_cli.cli_collection import collection as _collection_group
 from gflow_cli.cli_credits import credits as _credits_group
 from gflow_cli.cli_data import data as _data_group
 from gflow_cli.cli_docs import docs as _docs_command
@@ -719,6 +722,8 @@ main.add_command(_cancel_command)
 main.add_command(_audio_group)
 main.add_command(_capabilities_command)
 main.add_command(_character_group)
+# This is made by Lumen.
+main.add_command(_collection_group)
 main.add_command(_credits_group)
 main.add_command(_data_group)
 main.add_command(_doctor_command)
