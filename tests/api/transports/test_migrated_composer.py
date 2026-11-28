@@ -2117,19 +2117,47 @@ def _ours(status: int, url: str | None = None, *, wf: str = WF_OURS) -> list[Any
     return rec
 
 
+class ListingRoute:
+    """A routed request: ``fetch`` answers the listing, the way the real tab reads it."""
+
+    def __init__(self, response: FakeResponse) -> None:
+        self.response, self.fulfilled = response, False
+
+    async def fetch(self, **_kw: Any) -> FakeResponse:
+        return self.response
+
+    async def fulfill(self, **_kw: Any) -> None:
+        self.fulfilled = True
+
+    async def continue_(self) -> None:
+        return None
+
+
 class ListingTab(FakePage):
-    """The second tab the fallback opens: loading the project answers ``listing``."""
+    """The second tab the fallback opens: loading the project answers ``listing`` via its route."""
 
     def __init__(self, listing: str | None, *, goto_error: Exception | None = None) -> None:
         super().__init__()
         self.listing, self.closed, self.goto_error = listing, False, goto_error
+        self.routes: list[tuple[Callable[[str], bool], Callable[[ListingRoute], Any]]] = []
+
+    async def route(
+        self, matcher: Callable[[str], bool], handler: Callable[[ListingRoute], Any]
+    ) -> None:
+        self.routes.append((matcher, handler))
+
+    async def unroute_all(self, **_kw: Any) -> None:
+        self.routes.clear()
 
     async def goto(self, url: str, **kw: Any) -> None:
         await super().goto(url, **kw)
         if self.goto_error is not None:
             raise self.goto_error
         if self.listing is not None:
-            self._fire_response(FakeResponse(_batch_url("Zzl0ze"), self.listing))
+            url = _batch_url("Zzl0ze")
+            for matcher, handler in list(self.routes):
+                if matcher(url):
+                    await handler(ListingRoute(FakeResponse(url, self.listing)))
 
     async def close(self) -> None:
         self.closed = True
@@ -5691,8 +5719,14 @@ class _FailingTab:
     def on(self, *_: Any) -> None:
         pass
 
+    async def route(self, *_: Any) -> None:
+        pass
+
     async def goto(self, *_: Any, **__: Any) -> None:
         raise _OtherEngineError("goto: Timeout 30000ms exceeded")
+
+    async def unroute_all(self, **_: Any) -> None:
+        raise _OtherEngineError("Target closed")
 
     async def close(self) -> None:
         raise _OtherEngineError("Target closed")
