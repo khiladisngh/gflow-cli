@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import re
+import time
 from typing import TYPE_CHECKING, Any, cast
 
 import structlog
@@ -250,6 +251,49 @@ async def click_download_button(page: Page, *, media_id: str, prefix: str, route
 TILE_RELOAD_EVERY_MS = 10_000
 
 
+#: Wheel steps spent looking for a tile below the rendered part of a large grid.
+TILE_SCROLL_STEPS = 120
+#: Wheel steps in a row that move nothing: the grid's end.
+TILE_SCROLL_STILL_STEPS = 3
+#: The scroll offsets under the pointer (window and every ancestor of the element there).
+_SCROLL_POSITION_JS = """([x, y]) => {
+  const out = [window.scrollY];
+  for (let e = document.elementFromPoint(x, y); e; e = e.parentElement) out.push(e.scrollTop);
+  return out.join(',');
+}"""
+
+
+async def scroll_to_tile(page: Page, tile_selector: str, budget_ms: float) -> Locator | None:
+    """Wheel down the project grid until the tile is mounted; ``None`` if it never is.
+
+    A large project renders only the top of its grid (measured 2026-11-21, 1,460 items: an
+    image made two hours earlier had no tile, so its upscale failed as drift while newer
+    images upscaled fine). The rest mounts as the grid is scrolled. It stops at the grid's end
+    (nothing moves for a few steps) and within ``budget_ms``, the tile wait it shares.
+    """
+    viewport = page.viewport_size or {"width": 1280, "height": 800}
+    x, y = viewport["width"] / 2, viewport["height"] / 2
+    await page.mouse.move(x, y)
+    deadline = time.monotonic() + budget_ms / 1000
+    last, still = None, 0
+    for _ in range(TILE_SCROLL_STEPS):
+        if time.monotonic() >= deadline:
+            break
+        await page.mouse.wheel(0, 1600)
+        await page.wait_for_timeout(300)
+        tile = page.locator(tile_selector).first
+        if await tile.count():
+            await tile.scroll_into_view_if_needed(timeout=5000)
+            return tile
+        position = await page.evaluate(_SCROLL_POSITION_JS, [x, y])
+        still = still + 1 if position == last else 0
+        if still >= TILE_SCROLL_STILL_STEPS:
+            log.info("migrated_upscale.tile_scroll_end_of_grid")
+            break
+        last = position
+    return None
+
+
 async def open_tile_download_menu(
     page: Page,
     *,
@@ -270,6 +314,9 @@ async def open_tile_download_menu(
     if not tile:
         # A --project Flow will not open lands on a known page, not drift (#1053).
         await raise_if_known_landing(page, requested=f"project {project_id}", at=route)
+        started = time.monotonic()
+        tile = await scroll_to_tile(page, tile_selector, left_ms)
+        left_ms -= int((time.monotonic() - started) * 1000)
     while not tile and left_ms > 0:
         # #1067: the grid is a load-time listing, so a tile made seconds ago shows only
         # after a reload; waiting on the same load never gains it.
