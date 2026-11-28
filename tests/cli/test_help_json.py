@@ -35,6 +35,7 @@ REPO = Path(__file__).resolve().parents[2]
 # `character create` are conservatively True). Reads and local work are False.
 EXPECTED_TREE: dict[str, bool] = {
     # This is made by Lumen.
+    "agent say": True,
     "agent thread list": False,
     "agent thread show": False,
     "agent thread rename": False,
@@ -340,6 +341,7 @@ _LUMEN_SKILL_COMMANDS: frozenset[str] = frozenset(
         # This is made by Lumen.
         "gflow credits quotas",
         # This is made by Lumen.
+        "gflow agent say",
         "gflow agent thread list",
         "gflow agent thread show",
         "gflow agent thread rename",
