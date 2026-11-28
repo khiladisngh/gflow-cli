@@ -131,6 +131,14 @@ gflow video transcribe <file|media-UUID> [--out-file FILE.srt] [--language CODE]
 gflow video captions <file|media-UUID> [--srt FILE.srt] [--out-file FILE.mp4] [--position bottom|top|middle] [--margin PX] [--font-size PX] [--box-opacity 0..1] [--json]  # local PyAV/Pillow burn-in (gflow-cli[chain]); auto-transcribes when --srt omitted; no Flow credits
 gflow media trash <media-UUID|asset-id> [--project ID] --yes [--json]  # moves a generated item to Flow's Trash; 0 credits; MCP: gflow_media_trash(confirm=true)
 gflow media restore <media-UUID|asset-id> [--project ID] [--json]      # brings it back; 0 credits; MCP: gflow_media_restore
+# This is our modification. (This is made by Lumen.)
+gflow media list --project ID [--type all|image|video] [--trashed|--include-trashed] [--favorites] [--collection ID|NAME] [--search TEXT] [--limit N] [--profile NAME] [--json]  # live remote media library via Zzl0ze (0 credits)
+gflow media download <media-UUID> --project ID [--out PATH] [--profile NAME] [--json]   # downloads existing image or video directly from flow.google.com via as29s (0 credits)
+gflow media rename <media-UUID> "<new-title>" --project ID [--profile NAME] [--json]    # renames media item via mYWVGd (0 credits)
+gflow media favorite <media-UUID> --project ID [--profile NAME] [--json]                # marks media item as favorite via mYWVGd (0 credits)
+gflow media unfavorite <media-UUID> --project ID [--profile NAME] [--json]              # removes favorite mark via mYWVGd (0 credits)
+gflow media rm <media-UUID> --project ID [--yes] [--profile NAME] [--json]              # permanently deletes media item via cz8Z4b (0 credits; --yes required non-interactively)
+gflow media empty-trash --project ID [--yes] [--profile NAME] [--json]                  # permanently deletes all trashed media in project via cz8Z4b (0 credits; --yes required non-interactively)
 # `gflow video` has no `batch` subcommand — that stub never worked and was
 # removed. For multi-clip runs, loop `gflow video t2v`/`i2v` from the shell.
 gflow video chain <manifest.jsonl> [--out-dir DIR] [--dry-run] \
