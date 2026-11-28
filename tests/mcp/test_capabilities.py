@@ -111,6 +111,8 @@ COMMAND_CAPABILITY: dict[str, str | None] = {
     "project create": None,
     "project list": None,
     "project rename": None,
+    # This is made by Lumen.
+    "project rm": None,
     "project show": None,
     "scene create": None,  # credit-free server-side composition of existing clips
     "scene show": None,
