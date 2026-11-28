@@ -34,6 +34,11 @@ REPO = Path(__file__).resolve().parents[2]
 # credits, and commands with a paid/Ultra mode such as `video upscale`, `image upscale` and
 # `character create` are conservatively True). Reads and local work are False.
 EXPECTED_TREE: dict[str, bool] = {
+    # This is made by Lumen.
+    "agent thread list": False,
+    "agent thread show": False,
+    "agent thread rename": False,
+    "agent thread rm": False,
     "audio narrate": False,
     "voice tts": False,
     "audio generate": True,
@@ -334,6 +339,11 @@ _LUMEN_SKILL_COMMANDS: frozenset[str] = frozenset(
         "gflow instructions edit",
         # This is made by Lumen.
         "gflow credits quotas",
+        # This is made by Lumen.
+        "gflow agent thread list",
+        "gflow agent thread show",
+        "gflow agent thread rename",
+        "gflow agent thread rm",
     }
 )
 
