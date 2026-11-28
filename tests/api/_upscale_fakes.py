@@ -74,6 +74,12 @@ class FakeTarget:
         if not self.clickable:  # #1868: visible, but the click never lands
             raise PlaywrightTimeoutError(f"{self.what}: click timed out")
 
+    async def count(self) -> int:
+        return int(self.present)
+
+    async def scroll_into_view_if_needed(self, **_: Any) -> None:
+        return None
+
 
 class FakeMenu:
     """Stands in for ``page.locator('[role="menuitem"]')``."""
@@ -116,6 +122,8 @@ def fake_page(
     page.wait_for_timeout = AsyncMock()
     page.add_locator_handler = AsyncMock()
     page.remove_locator_handler = AsyncMock()
+    page.viewport_size = {"width": 1280, "height": 800}
+    page.mouse = MagicMock(move=AsyncMock(), wheel=AsyncMock())  # the grid scroll (scroll_to_tile)
     handlers: list[Callable[[Any], Awaitable[None]]] = []
     page.response_handlers = handlers
 
