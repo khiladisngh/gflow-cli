@@ -1,0 +1,1296 @@
+"""Flow Agent Batch Workflows (``gflow agent batch``) on flow.google.com.
+
+# This is made by Lumen.
+
+Orchestrates multi-image batch generation through :mod:`gflow_cli.api.transports.lumen_agent_chat`,
+with deterministic optimal 1-to-1 prompt-to-output matching, prompt-matched downloads via
+:mod:`gflow_cli.api.transports.lumen_media`, automated workspace housekeeping (rename, collection
+organization via :mod:`gflow_cli.api.transports.lumen_collections`, optional unmatched trash via
+:mod:`gflow_cli.services.media_trash`), and strict fail-closed cumulative credit-spend guarding.
+
+Zero signed CDN URLs, cookies, or tokens are exposed in any public DTO, JSON output, or report.
+"""
+
+# This is made by Lumen.
+from __future__ import annotations
+
+import json
+import re
+import tomllib
+from dataclasses import dataclass, field, replace
+from pathlib import Path
+from typing import TYPE_CHECKING, Any, Literal, cast
+
+from gflow_cli.api.transports import (
+    lumen_agent_chat,
+    lumen_agent_threads,
+    lumen_collections,
+    lumen_media,
+)
+from gflow_cli.api.video import is_media_uuid
+from gflow_cli.config import Settings, get_settings
+from gflow_cli.errors import ConfigurationError, FlowApiError
+from gflow_cli.services import media_trash
+
+if TYPE_CHECKING:
+    from collections.abc import Sequence
+
+DEFAULT_BATCH_MODEL = "Nano Banana 2.1"
+DEFAULT_CHUNK_SIZE = 4
+MIN_CHUNK_SIZE = 1
+MAX_CHUNK_SIZE = 8
+_MAX_STEM_LEN = 120
+
+AgentBatchMode = Literal["auto", "single-turn", "per-item"]
+ResolvedBatchMode = Literal["single-turn", "per-item"]
+AgentBatchStatus = Literal["completed", "partial", "awaiting_approval", "failed"]
+AgentBatchItemStatus = Literal["matched", "unmatched", "failed", "awaiting_approval", "skipped"]
+MatchMethod = Literal["exact", "prompt_similarity", "positional", "single_item"]
+
+_SIGNED_URL_RE = re.compile(
+    r"https?://(?:flow-content\.google|lh3\.google(?:usercontent)?\.com"
+    r"|storage\.googleapis\.com|[A-Za-z0-9.-]+\.googlevideo\.com)/[^\s\"'<>]+"
+)
+_TOKEN_RE = re.compile(r"[a-z0-9]+")
+_NON_SAFE_STEM_RE = re.compile(r"[^A-Za-z0-9_-]+")
+_KNOWN_IMAGE_EXTS: frozenset[str] = frozenset({".jpg", ".jpeg", ".png", ".webp", ".gif"})
+_WINDOWS_RESERVED_STEMS: frozenset[str] = frozenset(
+    {
+        "con",
+        "prn",
+        "aux",
+        "nul",
+        *(f"com{i}" for i in range(1, 10)),
+        *(f"lpt{i}" for i in range(1, 10)),
+    }
+)
+_STOPWORDS: frozenset[str] = frozenset(
+    {
+        "a",
+        "an",
+        "and",
+        "are",
+        "as",
+        "at",
+        "by",
+        "for",
+        "from",
+        "generate",
+        "image",
+        "in",
+        "into",
+        "is",
+        "of",
+        "on",
+        "or",
+        "photo",
+        "picture",
+        "the",
+        "to",
+        "with",
+    }
+)
+
+
+# ---------------------------------------------------------------------------
+# Public frozen DTOs (zero signed URLs exposed anywhere)
+# ---------------------------------------------------------------------------
+
+
+# This is made by Lumen.
+def _strip_signed_urls(text: str) -> str:
+    return _SIGNED_URL_RE.sub("[redacted-media-url]", text)
+
+
+def _clean_opt(text: str | None) -> str | None:
+    return _strip_signed_urls(text) if text is not None else None
+
+
+# This is made by Lumen.
+@dataclass(frozen=True)
+class AgentBatchItem:
+    """One validated batch item from a JSON/TOML manifest or ``--prompt`` option."""
+
+    id: str
+    prompt: str
+    name: str | None = None
+    filename: str | None = None
+    aspect_ratio: str | None = None
+    model: str | None = None
+    refs: tuple[str, ...] = ()
+    characters: tuple[str, ...] = ()
+    collection: str | None = None
+
+
+# This is made by Lumen.
+@dataclass(frozen=True)
+class AgentBatchRequest:
+    """Validated inputs for running ``gflow agent batch``."""
+
+    project_id: str
+    items: tuple[AgentBatchItem, ...]
+    mode: AgentBatchMode = "auto"
+    chunk_size: int = DEFAULT_CHUNK_SIZE
+    thread_id: str | None = None
+    separate_threads: bool = False
+    default_model: str = DEFAULT_BATCH_MODEL
+    default_aspect: str | None = None
+    refs: tuple[str, ...] = ()
+    characters: tuple[str, ...] = ()
+    out_dir: Path | None = None
+    rename_outputs: bool = False
+    collection: str | None = None
+    trash_unmatched: bool = False
+    approve_spend: bool = False
+    max_credits: int = 0
+    timeout_s: float = 240.0
+    profile_name: str | None = None
+
+
+# This is made by Lumen.
+@dataclass(frozen=True)
+class AgentBatchItemResult:
+    """Per-item outcome for one manifest entry (zero signed URLs)."""
+
+    item_id: str
+    prompt: str
+    status: AgentBatchItemStatus
+    thread_id: str | None = None
+    turn_id: str | None = None
+    media_id: str | None = None
+    workflow_id: str | None = None
+    media_type: str | None = None
+    aspect_ratio: str | None = None
+    model: str | None = None
+    generated_prompt: str | None = None
+    match_score: float = 0.0
+    match_method: MatchMethod | None = None
+    downloaded_path: Path | None = None
+    renamed_title: str | None = None
+    collection_id: str | None = None
+    collection_name: str | None = None
+    error: str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize for ``--json`` and ``--report`` output (zero signed URLs)."""
+        return {
+            "item_id": self.item_id,
+            "prompt": _strip_signed_urls(self.prompt),
+            "status": self.status,
+            "thread_id": self.thread_id,
+            "turn_id": self.turn_id,
+            "media_id": self.media_id,
+            "workflow_id": self.workflow_id,
+            "media_type": self.media_type,
+            "aspect_ratio": self.aspect_ratio,
+            "model": _clean_opt(self.model),
+            "generated_prompt": _clean_opt(self.generated_prompt),
+            "match_score": round(self.match_score, 4),
+            "match_method": self.match_method,
+            "downloaded_path": str(self.downloaded_path) if self.downloaded_path else None,
+            "renamed_title": _clean_opt(self.renamed_title),
+            "collection_id": self.collection_id,
+            "collection_name": _clean_opt(self.collection_name),
+            "error": _clean_opt(self.error),
+        }
+
+
+# This is made by Lumen.
+@dataclass(frozen=True)
+class AgentBatchSummary:
+    """Aggregate counts across a completed, partial, halted, or failed batch."""
+
+    total: int = 0
+    matched: int = 0
+    unmatched_items: int = 0
+    failed: int = 0
+    awaiting_approval: int = 0
+    skipped: int = 0
+    downloaded: int = 0
+    renamed: int = 0
+    organized: int = 0
+    unmatched_outputs: int = 0
+    trashed_unmatched: int = 0
+
+    def to_dict(self) -> dict[str, int]:
+        """Serialize summary counters for ``--json`` output."""
+        return {
+            "total": self.total,
+            "matched": self.matched,
+            "unmatched_items": self.unmatched_items,
+            "failed": self.failed,
+            "awaiting_approval": self.awaiting_approval,
+            "skipped": self.skipped,
+            "downloaded": self.downloaded,
+            "renamed": self.renamed,
+            "organized": self.organized,
+            "unmatched_outputs": self.unmatched_outputs,
+            "trashed_unmatched": self.trashed_unmatched,
+        }
+
+
+# This is made by Lumen.
+@dataclass(frozen=True)
+class AgentBatchResult:
+    """Structured batch workflow result (zero signed URLs)."""
+
+    status: AgentBatchStatus
+    project_id: str
+    thread_id: str | None = None
+    thread_ids: tuple[str, ...] = ()
+    turn_ids: tuple[str, ...] = ()
+    mode_used: ResolvedBatchMode = "single-turn"
+    items: tuple[AgentBatchItemResult, ...] = ()
+    unmatched_outputs: tuple[lumen_agent_threads.AgentGeneratedOutput, ...] = ()
+    trashed_unmatched_ids: tuple[str, ...] = ()
+    pending_permissions: tuple[lumen_agent_threads.AgentPermissionRequest, ...] = ()
+    credits_approved: int = 0
+    summary: AgentBatchSummary = field(default_factory=AgentBatchSummary)
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize for ``--json`` and ``--report`` output (zero signed URLs)."""
+        return {
+            "status": self.status,
+            "project_id": self.project_id,
+            "thread_id": self.thread_id,
+            "thread_ids": list(self.thread_ids),
+            "turn_ids": list(self.turn_ids),
+            "mode_used": self.mode_used,
+            "items": [item.to_dict() for item in self.items],
+            "unmatched_outputs": [out.to_dict() for out in self.unmatched_outputs],
+            "trashed_unmatched_ids": list(self.trashed_unmatched_ids),
+            "pending_permissions": [perm.to_dict() for perm in self.pending_permissions],
+            "credits_approved": self.credits_approved,
+            "summary": self.summary.to_dict(),
+        }
+
+
+# ---------------------------------------------------------------------------
+# Pure manifest loading, validation & filename sanitization
+# ---------------------------------------------------------------------------
+
+
+# This is made by Lumen.
+def sanitize_filename_stem(raw: str) -> str:
+    """Sanitize a manifest ``filename`` or ``id`` into a traversal-free stem without dots.
+
+    Rejects path separators, drive letters, ``..`` segments, null bytes, and Windows reserved
+    device names. Strips a single trailing image extension (e.g. ``.jpg``) so
+    :func:`lumen_media.download_remote_media` can append Flow's magic-byte extension cleanly.
+    """
+    cleaned = raw.strip()
+    if not cleaned:
+        msg = "Filename stem must not be empty or blank."
+        raise ValueError(msg)
+    if any(bad in cleaned for bad in ("/", "\\", ":", "\x00")) or ".." in cleaned:
+        msg = f"Unsafe filename {raw!r}: path traversal or separator characters are not allowed."
+        raise ValueError(msg)
+    low = cleaned.lower()
+    for ext in _KNOWN_IMAGE_EXTS:
+        if low.endswith(ext) and len(cleaned) > len(ext):
+            cleaned = cleaned[: -len(ext)]
+            break
+    sanitized = _NON_SAFE_STEM_RE.sub("_", cleaned).strip("_-")
+    if not sanitized:
+        msg = f"Unsafe filename {raw!r}: no valid filename characters remain after sanitization."
+        raise ValueError(msg)
+    if sanitized.lower() in _WINDOWS_RESERVED_STEMS:
+        msg = f"Unsafe filename {raw!r}: reserved device name."
+        raise ValueError(msg)
+    return sanitized[:_MAX_STEM_LEN]
+
+
+def _optional_str(entry: dict[str, Any], *keys: str, item_label: str) -> str | None:
+    for key in keys:
+        if key not in entry or entry[key] is None:
+            continue
+        val = entry[key]
+        if not isinstance(val, str):
+            msg = f"{item_label}: '{key}' must be a string."
+            raise ValueError(msg)
+        stripped = val.strip()
+        if not stripped:
+            msg = f"{item_label}: '{key}' must not be blank."
+            raise ValueError(msg)
+        return stripped
+    return None
+
+
+def _optional_str_tuple(
+    entry: dict[str, Any],
+    *keys: str,
+    item_label: str,
+    base_dir: Path | None = None,
+    resolve_local_files: bool = False,
+) -> tuple[str, ...]:
+    for key in keys:
+        if key not in entry or entry[key] is None:
+            continue
+        raw = entry[key]
+        if not isinstance(raw, list):
+            msg = f"{item_label}: '{key}' must be a list of strings."
+            raise ValueError(msg)
+        out: list[str] = []
+        for elem in cast("list[Any]", raw):
+            if not isinstance(elem, str) or not elem.strip():
+                msg = f"{item_label}: every value in '{key}' must be a non-blank string."
+                raise ValueError(msg)
+            val = elem.strip()
+            if resolve_local_files and base_dir is not None and not is_media_uuid(val):
+                candidate = Path(val)
+                if not candidate.is_absolute() and not candidate.exists():
+                    rel = base_dir / candidate
+                    if rel.is_file():
+                        val = str(rel)
+            out.append(val)
+        return tuple(out)
+    return ()
+
+
+def _parse_single_manifest_entry(
+    entry: object,
+    idx: int,
+    *,
+    seen_ids: set[str],
+    base_dir: Path | None,
+) -> AgentBatchItem:
+    label = f"item #{idx}"
+    if not isinstance(entry, dict):
+        msg = f"{label} must be a JSON object / TOML table."
+        raise ValueError(msg)
+    row = cast("dict[str, Any]", entry)
+
+    raw_id = row.get("id")
+    if raw_id is None:
+        item_id = f"item-{idx:02d}"
+    elif isinstance(raw_id, str) and raw_id.strip():
+        item_id = raw_id.strip()
+    else:
+        msg = f"{label}: 'id' must be a non-blank string."
+        raise ValueError(msg)
+    if item_id in seen_ids:
+        msg = f"Duplicate batch item id: {item_id!r}."
+        raise ValueError(msg)
+    seen_ids.add(item_id)
+
+    raw_prompt = row.get("prompt")
+    if not isinstance(raw_prompt, str) or not raw_prompt.strip():
+        msg = f"Item {item_id!r}: 'prompt' is required and must be a non-blank string."
+        raise ValueError(msg)
+
+    raw_filename = _optional_str(row, "filename", item_label=f"Item {item_id!r}")
+    safe_filename = sanitize_filename_stem(raw_filename) if raw_filename is not None else None
+    return AgentBatchItem(
+        id=item_id,
+        prompt=raw_prompt.strip(),
+        name=_optional_str(row, "name", item_label=f"Item {item_id!r}"),
+        filename=safe_filename,
+        aspect_ratio=_optional_str(row, "aspect_ratio", "aspect", item_label=f"Item {item_id!r}"),
+        model=_optional_str(row, "model", item_label=f"Item {item_id!r}"),
+        refs=_optional_str_tuple(
+            row,
+            "refs",
+            "ref",
+            item_label=f"Item {item_id!r}",
+            base_dir=base_dir,
+            resolve_local_files=True,
+        ),
+        characters=_optional_str_tuple(
+            row, "characters", "character", item_label=f"Item {item_id!r}"
+        ),
+        collection=_optional_str(row, "collection", item_label=f"Item {item_id!r}"),
+    )
+
+
+def _extract_raw_entries(data: object, *, source_name: str) -> list[Any]:
+    if isinstance(data, list):
+        return cast("list[Any]", data)
+    if isinstance(data, dict):
+        mapping = cast("dict[str, Any]", data)
+        for key in ("items", "item"):
+            val = mapping.get(key)
+            if isinstance(val, list):
+                return cast("list[Any]", val)
+    msg = (
+        f"{source_name} must contain a JSON list, a JSON {{'items': [...]}} object, "
+        "or TOML [[item]] tables."
+    )
+    raise ValueError(msg)
+
+
+# This is made by Lumen.
+def load_batch_manifest(path: Path) -> tuple[AgentBatchItem, ...]:
+    """Load and validate a JSON or TOML batch manifest into :class:`AgentBatchItem` rows."""
+    try:
+        raw_bytes = path.read_bytes()
+    except OSError as exc:
+        msg = f"Could not read manifest {path.name}: {exc}"
+        raise ValueError(msg) from exc
+
+    try:
+        data: Any = (
+            json.loads(raw_bytes.decode("utf-8"))
+            if path.suffix.lower() == ".json"
+            else tomllib.loads(raw_bytes.decode("utf-8"))
+        )
+    except (json.JSONDecodeError, tomllib.TOMLDecodeError, UnicodeDecodeError) as exc:
+        msg = f"Could not parse {path.name}: {exc}"
+        raise ValueError(msg) from exc
+
+    entries = _extract_raw_entries(data, source_name=path.name)
+    if not entries:
+        msg = f"Manifest {path.name} contains no items."
+        raise ValueError(msg)
+
+    seen_ids: set[str] = set()
+    items = tuple(
+        _parse_single_manifest_entry(
+            entry, idx, seen_ids=seen_ids, base_dir=path.expanduser().resolve().parent
+        )
+        for idx, entry in enumerate(entries, start=1)
+    )
+    return items
+
+
+# This is made by Lumen.
+def build_items_from_prompts(prompts: Sequence[str]) -> tuple[AgentBatchItem, ...]:
+    """Build validated :class:`AgentBatchItem` rows from repeatable CLI ``--prompt`` values."""
+    if not prompts:
+        msg = "Provide --file <manifest> or at least one --prompt."
+        raise ValueError(msg)
+    items: list[AgentBatchItem] = []
+    for idx, raw in enumerate(prompts, start=1):
+        cleaned = raw.strip()
+        if not cleaned:
+            msg = f"--prompt #{idx} must not be empty or blank."
+            raise ValueError(msg)
+        items.append(AgentBatchItem(id=f"item-{idx:02d}", prompt=cleaned))
+    return tuple(items)
+
+
+# ---------------------------------------------------------------------------
+# Pure mode selection, chunking & structured prompt builders
+# ---------------------------------------------------------------------------
+
+
+def _dedupe_strs(values: Sequence[str]) -> tuple[str, ...]:
+    seen: set[str] = set()
+    out: list[str] = []
+    for val in values:
+        cleaned = val.strip()
+        if cleaned and cleaned not in seen:
+            seen.add(cleaned)
+            out.append(cleaned)
+    return tuple(out)
+
+
+def _item_effective_bindings(
+    item: AgentBatchItem,
+    *,
+    shared_refs: Sequence[str],
+    shared_characters: Sequence[str],
+) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    return (
+        _dedupe_strs((*shared_refs, *item.refs)),
+        _dedupe_strs((*shared_characters, *item.characters)),
+    )
+
+
+def _all_items_share_bindings(
+    items: Sequence[AgentBatchItem],
+    *,
+    shared_refs: Sequence[str],
+    shared_characters: Sequence[str],
+) -> bool:
+    if not items:
+        return True
+    first = _item_effective_bindings(
+        items[0], shared_refs=shared_refs, shared_characters=shared_characters
+    )
+    return all(
+        _item_effective_bindings(item, shared_refs=shared_refs, shared_characters=shared_characters)
+        == first
+        for item in items[1:]
+    )
+
+
+# This is made by Lumen.
+def resolve_batch_mode(
+    items: Sequence[AgentBatchItem],
+    *,
+    mode: AgentBatchMode,
+    separate_threads: bool = False,
+    shared_refs: Sequence[str] = (),
+    shared_characters: Sequence[str] = (),
+) -> ResolvedBatchMode:
+    """Resolve ``auto|single-turn|per-item`` into the concrete execution strategy."""
+    if mode == "single-turn":
+        if separate_threads:
+            msg = "--separate-threads is only valid with --mode per-item or --mode auto."
+            raise ValueError(msg)
+        if not _all_items_share_bindings(
+            items, shared_refs=shared_refs, shared_characters=shared_characters
+        ):
+            msg = (
+                "Items have differing per-item refs or characters; "
+                "use --mode per-item or --mode auto."
+            )
+            raise ValueError(msg)
+        return "single-turn"
+    if mode == "per-item":
+        return "per-item"
+    if separate_threads or len(items) <= 1:
+        return "per-item"
+    if _all_items_share_bindings(
+        items, shared_refs=shared_refs, shared_characters=shared_characters
+    ):
+        return "single-turn"
+    return "per-item"
+
+
+# This is made by Lumen.
+def chunk_items(
+    items: Sequence[AgentBatchItem],
+    *,
+    chunk_size: int,
+) -> list[tuple[int, tuple[AgentBatchItem, ...]]]:
+    """Slice ``items`` into ``(start_index, chunk)`` tuples of size ``chunk_size``."""
+    if chunk_size < MIN_CHUNK_SIZE or chunk_size > MAX_CHUNK_SIZE:
+        msg = f"--chunk-size must be between {MIN_CHUNK_SIZE} and {MAX_CHUNK_SIZE}."
+        raise ValueError(msg)
+    return [
+        (offset, tuple(items[offset : offset + chunk_size]))
+        for offset in range(0, len(items), chunk_size)
+    ]
+
+
+# This is made by Lumen.
+def build_chunk_prompt(
+    items: Sequence[AgentBatchItem],
+    *,
+    default_model: str = DEFAULT_BATCH_MODEL,
+    default_aspect: str | None = None,
+) -> str:
+    """Build a structured Flow Agent prompt requesting exactly ``N`` distinct images."""
+    count = len(items)
+    models = [item.model or default_model for item in items]
+    aspects = [item.aspect_ratio or default_aspect for item in items]
+    common_model = models[0] if len(set(models)) == 1 else default_model
+    common_aspect = aspects[0] if len(set(aspects)) == 1 else default_aspect
+
+    header_parts = [
+        f"Generate exactly {count} separate, distinct images "
+        f"(1 image for each numbered prompt below, {count} images total; "
+        "do not combine them into one image and do not create extra variations).",
+        f'Use image model "{common_model}"'
+        + (f" and aspect ratio {common_aspect}" if common_aspect else "")
+        + ". Generate images only (no videos).",
+    ]
+    lines: list[str] = [" ".join(header_parts), ""]
+    for idx, item in enumerate(items, start=1):
+        item_model = item.model or default_model
+        item_aspect = item.aspect_ratio or default_aspect
+        overrides: list[str] = []
+        if item_model != common_model:
+            overrides.append(f"model: {item_model}")
+        if item_aspect and item_aspect != common_aspect:
+            overrides.append(f"aspect ratio: {item_aspect}")
+        suffix = f" ({', '.join(overrides)})" if overrides else ""
+        lines.append(f"{idx}. {item.prompt}{suffix}")
+    return "\n".join(lines)
+
+
+# This is made by Lumen.
+def build_per_item_prompt(
+    item: AgentBatchItem,
+    *,
+    default_model: str = DEFAULT_BATCH_MODEL,
+    default_aspect: str | None = None,
+) -> str:
+    """Build a single-item Flow Agent prompt preserving ``{ref}`` and ``@Character`` mentions."""
+    model = item.model or default_model
+    aspect = item.aspect_ratio or default_aspect
+    aspect_clause = f" in aspect ratio {aspect}" if aspect else ""
+    return (
+        f'Generate 1 image using image model "{model}"{aspect_clause} '
+        f"(image only, no video, no extra variations):\n{item.prompt}"
+    )
+
+
+# ---------------------------------------------------------------------------
+# Pure deterministic prompt-to-output optimal 1-to-1 bipartite matcher
+# ---------------------------------------------------------------------------
+
+
+def _normalize_text(text: str) -> str:
+    return " ".join(text.lower().split())
+
+
+def _content_tokens(text: str) -> set[str]:
+    all_tokens = set(_TOKEN_RE.findall(text.lower()))
+    filtered = all_tokens - _STOPWORDS
+    return filtered or all_tokens
+
+
+# This is made by Lumen.
+def compute_prompt_similarity(item_prompt: str, output_prompt: str | None) -> tuple[float, bool]:
+    """Score lexical similarity between a manifest prompt and Flow's generated prompt.
+
+    Returns ``(score, is_exact)`` with ``score`` in ``[0.0, 1.0]``.
+    """
+    norm_item = _normalize_text(item_prompt)
+    norm_out = _normalize_text(output_prompt or "")
+    if not norm_item or not norm_out:
+        return 0.0, False
+    if norm_item == norm_out:
+        return 1.0, True
+
+    item_toks = _content_tokens(norm_item)
+    out_toks = _content_tokens(norm_out)
+    union = item_toks | out_toks
+    if not union:
+        return 0.0, False
+    overlap = len(item_toks & out_toks)
+    jaccard = overlap / len(union)
+    recall = overlap / len(item_toks) if item_toks else 0.0
+    score = 0.45 * jaccard + 0.55 * recall
+    if norm_item in norm_out or norm_out in norm_item:
+        score = max(score, 0.9)
+    return min(0.99, round(score, 6)), False
+
+
+def _hungarian_find_next_col(
+    cost_row: list[float],
+    u_row: float,
+    v: list[float],
+    minv: list[float],
+    way: list[int],
+    used: list[bool],
+    j0: int,
+) -> tuple[float, int]:
+    delta = float("inf")
+    j1 = 0
+    for col in range(1, len(cost_row) + 1):
+        if used[col]:
+            continue
+        cur = cost_row[col - 1] - u_row - v[col]
+        if cur < minv[col]:
+            minv[col] = cur
+            way[col] = j0
+        if minv[col] < delta:
+            delta = minv[col]
+            j1 = col
+    return delta, j1
+
+
+def _hungarian_augment_row(
+    cost: list[list[float]],
+    row: int,
+    u: list[float],
+    v: list[float],
+    p: list[int],
+    way: list[int],
+) -> None:
+    n_cols = len(cost[0])
+    p[0] = row
+    j0 = 0
+    minv = [float("inf")] * (n_cols + 1)
+    used = [False] * (n_cols + 1)
+    while True:
+        used[j0] = True
+        i0 = p[j0]
+        delta, j1 = _hungarian_find_next_col(cost[i0 - 1], u[i0], v, minv, way, used, j0)
+        for col in range(n_cols + 1):
+            if used[col]:
+                u[p[col]] += delta
+                v[col] -= delta
+            else:
+                minv[col] -= delta
+        j0 = j1
+        if p[j0] == 0:
+            break
+    while j0 != 0:
+        j1 = way[j0]
+        p[j0] = p[j1]
+        j0 = j1
+
+
+def _hungarian_min_cost(cost: list[list[float]]) -> list[int]:
+    """Exact Kuhn-Munkres assignment minimizing sum of costs for ``rows <= cols``."""
+    n_rows = len(cost)
+    n_cols = len(cost[0])
+    u = [0.0] * (n_rows + 1)
+    v = [0.0] * (n_cols + 1)
+    p = [0] * (n_cols + 1)
+    way = [0] * (n_cols + 1)
+    for row in range(1, n_rows + 1):
+        _hungarian_augment_row(cost, row, u, v, p, way)
+    assignment = [-1] * n_rows
+    for col in range(1, n_cols + 1):
+        if p[col] > 0:
+            assignment[p[col] - 1] = col - 1
+    return assignment
+
+
+def _optimal_pairs(
+    scores: list[list[float]],
+    n_items: int,
+    n_outputs: int,
+) -> list[tuple[int, int]]:
+    # Weight dominates on prompt similarity; small penalties break exact ties by order.
+    if n_items <= n_outputs:
+        cost = [
+            [-scores[i][j] + 1e-6 * abs(i - j) + 1e-9 * j for j in range(n_outputs)]
+            for i in range(n_items)
+        ]
+        assigned = _hungarian_min_cost(cost)
+        return [(i, assigned[i]) for i in range(n_items) if assigned[i] >= 0]
+    cost_t = [
+        [-scores[i][j] + 1e-6 * abs(i - j) + 1e-9 * i for i in range(n_items)]
+        for j in range(n_outputs)
+    ]
+    assigned_t = _hungarian_min_cost(cost_t)
+    return [(assigned_t[j], j) for j in range(n_outputs) if assigned_t[j] >= 0]
+
+
+# This is made by Lumen.
+def match_outputs_to_items(
+    items: Sequence[AgentBatchItem],
+    outputs: Sequence[lumen_agent_threads.AgentGeneratedOutput],
+) -> tuple[
+    dict[int, tuple[lumen_agent_threads.AgentGeneratedOutput, float, MatchMethod]],
+    tuple[lumen_agent_threads.AgentGeneratedOutput, ...],
+]:
+    """Perform deterministic optimal 1-to-1 matching between batch items and generated outputs."""
+    if not items or not outputs:
+        return {}, tuple(outputs)
+
+    n_items = len(items)
+    n_outputs = len(outputs)
+    scores: list[list[float]] = []
+    exacts: list[list[bool]] = []
+    for item in items:
+        row_scores: list[float] = []
+        row_exact: list[bool] = []
+        for out in outputs:
+            sc, is_ex = compute_prompt_similarity(item.prompt, out.prompt)
+            row_scores.append(sc)
+            row_exact.append(is_ex)
+        scores.append(row_scores)
+        exacts.append(row_exact)
+
+    pairs = _optimal_pairs(scores, n_items, n_outputs)
+    matched: dict[int, tuple[lumen_agent_threads.AgentGeneratedOutput, float, MatchMethod]] = {}
+    used_outputs: set[int] = set()
+    for item_idx, out_idx in pairs:
+        used_outputs.add(out_idx)
+        score = scores[item_idx][out_idx]
+        if exacts[item_idx][out_idx]:
+            method: MatchMethod = "exact"
+        elif score > 0.0:
+            method = "prompt_similarity"
+        elif n_items == 1 and n_outputs == 1:
+            method = "single_item"
+        else:
+            method = "positional"
+        matched[item_idx] = (outputs[out_idx], round(score, 4), method)
+
+    unmatched = tuple(out for idx, out in enumerate(outputs) if idx not in used_outputs)
+    return matched, unmatched
+
+
+# ---------------------------------------------------------------------------
+# Turn output extraction & post-batch housekeeping helpers
+# ---------------------------------------------------------------------------
+
+
+def _extract_turn_image_outputs(
+    turn_result: lumen_agent_chat.AgentSayResult,
+    *,
+    seen_media_ids: set[str],
+) -> tuple[lumen_agent_threads.AgentGeneratedOutput, ...]:
+    added_by_id = {m.media_id: m for m in turn_result.workspace_diff.added_media}
+    collected: list[lumen_agent_threads.AgentGeneratedOutput] = []
+    local_seen: set[str] = set()
+
+    for out in turn_result.outputs:
+        if out.media_id in seen_media_ids or out.media_id in local_seen:
+            continue
+        added = added_by_id.get(out.media_id)
+        mtype = (
+            out.media_type if out.media_type != "unknown" else (added.media_type if added else "")
+        )
+        if mtype != "image" or out.status != "success":
+            continue
+        local_seen.add(out.media_id)
+        prompt_text = out.prompt or (added.prompt_excerpt if added else None)
+        collected.append(
+            lumen_agent_threads.AgentGeneratedOutput(
+                media_id=out.media_id,
+                workflow_id=out.workflow_id or (added.workflow_id if added else None),
+                media_type="image",
+                status="success",
+                aspect_ratio=out.aspect_ratio,
+                model=_clean_opt(out.model),
+                model_key=out.model_key,
+                prompt=_clean_opt(prompt_text),
+                reference_media_ids=out.reference_media_ids,
+                reference_character_ids=out.reference_character_ids,
+                error_message=_clean_opt(out.error_message),
+            )
+        )
+
+    for item in turn_result.workspace_diff.added_media:
+        if (
+            item.media_type != "image"
+            or item.media_id in seen_media_ids
+            or item.media_id in local_seen
+        ):
+            continue
+        local_seen.add(item.media_id)
+        collected.append(
+            lumen_agent_threads.AgentGeneratedOutput(
+                media_id=item.media_id,
+                workflow_id=item.workflow_id,
+                media_type="image",
+                status="success",
+                prompt=_clean_opt(item.prompt_excerpt or item.title or None),
+            )
+        )
+
+    seen_media_ids.update(local_seen)
+    return tuple(collected)
+
+
+def _unique_download_stem(item: AgentBatchItem, used_stems: set[str]) -> str:
+    base = sanitize_filename_stem(item.filename or item.id)
+    candidate = base
+    suffix = 2
+    while candidate.lower() in used_stems:
+        candidate = f"{base[: _MAX_STEM_LEN - 6]}-{suffix}"
+        suffix += 1
+    used_stems.add(candidate.lower())
+    return candidate
+
+
+async def _download_matched_items(
+    profile_dir: Path,
+    request: AgentBatchRequest,
+    results: list[AgentBatchItemResult],
+    *,
+    settings: Settings,
+) -> None:
+    if request.out_dir is None:
+        return
+    target_dir = request.out_dir.expanduser()
+    target_dir.mkdir(parents=True, exist_ok=True)
+    used_stems: set[str] = set()
+    for idx, res in enumerate(results):
+        if res.status != "matched" or not res.media_id:
+            continue
+        stem = _unique_download_stem(request.items[idx], used_stems)
+        dest_hint = target_dir / stem
+        if dest_hint.resolve().parent != target_dir.resolve():
+            raise ConfigurationError(
+                detail=f"Refusing unsafe output path for item {res.item_id!r}."
+            )
+        dl = await lumen_media.download_remote_media(
+            profile_dir,
+            res.media_id,
+            request.project_id,
+            out=dest_hint,
+            settings=settings,
+        )
+        results[idx] = replace(
+            res,
+            workflow_id=res.workflow_id or dl.workflow_id,
+            downloaded_path=dl.path,
+        )
+
+
+async def _rename_matched_items(
+    profile_dir: Path,
+    request: AgentBatchRequest,
+    results: list[AgentBatchItemResult],
+    *,
+    settings: Settings,
+) -> None:
+    if not request.rename_outputs:
+        return
+    for idx, res in enumerate(results):
+        if res.status != "matched" or not res.media_id:
+            continue
+        item = request.items[idx]
+        target_title = item.name or item.id
+        updated = await lumen_media.rename_remote_media(
+            profile_dir,
+            res.media_id,
+            request.project_id,
+            target_title,
+            settings=settings,
+        )
+        results[idx] = replace(
+            res,
+            workflow_id=res.workflow_id or updated.workflow_id,
+            renamed_title=updated.title or target_title,
+        )
+
+
+def _find_existing_collection(
+    collections: Sequence[lumen_collections.RemoteCollection],
+    ref: str,
+    *,
+    project_id: str,
+) -> lumen_collections.RemoteCollection | None:
+    needle = ref.strip()
+    low = needle.lower()
+    for col in collections:
+        if col.collection_id.lower() == low:
+            return col
+    exact = [col for col in collections if col.name.strip() == needle]
+    if len(exact) == 1:
+        return exact[0]
+    if len(exact) > 1:
+        ids = ", ".join(c.collection_id for c in exact)
+        raise FlowApiError(
+            f"Ambiguous collection name {needle!r} in project {project_id!r} ({ids}).",
+            status=400,
+            route=f"batchexecute:{lumen_collections.PROJECT_READ_RPC}",
+            charged="no",
+        )
+    ci = [col for col in collections if col.name.strip().lower() == low]
+    if len(ci) == 1:
+        return ci[0]
+    if len(ci) > 1:
+        ids = ", ".join(c.collection_id for c in ci)
+        raise FlowApiError(
+            f"Ambiguous collection name {needle!r} in project {project_id!r} ({ids}).",
+            status=400,
+            route=f"batchexecute:{lumen_collections.PROJECT_READ_RPC}",
+            charged="no",
+        )
+    return None
+
+
+async def _organize_matched_items(
+    profile_dir: Path,
+    request: AgentBatchRequest,
+    results: list[AgentBatchItemResult],
+    *,
+    settings: Settings,
+) -> None:
+    grouped: dict[str, list[int]] = {}
+    for idx, res in enumerate(results):
+        if res.status != "matched" or not res.media_id:
+            continue
+        col_ref = request.items[idx].collection or request.collection
+        if col_ref and col_ref.strip():
+            grouped.setdefault(col_ref.strip(), []).append(idx)
+    if not grouped:
+        return
+
+    known = list(
+        await lumen_collections.list_remote_collections(
+            profile_dir, request.project_id, settings=settings
+        )
+    )
+    for col_ref, indices in grouped.items():
+        media_ids = [mid for i in indices if (mid := results[i].media_id) is not None]
+        existing = _find_existing_collection(known, col_ref, project_id=request.project_id)
+        if existing is not None:
+            moved = await lumen_collections.add_items_to_collection(
+                profile_dir,
+                existing.collection_id,
+                media_ids,
+                request.project_id,
+                settings=settings,
+            )
+            col_id, col_name = moved.collection_id, moved.name
+        else:
+            if is_media_uuid(col_ref):
+                raise FlowApiError(
+                    f"Collection {col_ref!r} not found in project {request.project_id!r}.",
+                    status=404,
+                    code=5,
+                    route=f"batchexecute:{lumen_collections.PROJECT_READ_RPC}",
+                    charged="no",
+                )
+            created = await lumen_collections.create_remote_collection(
+                profile_dir,
+                request.project_id,
+                col_ref,
+                item_ids=media_ids,
+                settings=settings,
+            )
+            known.append(created)
+            col_id, col_name = created.collection_id, created.name
+        for i in indices:
+            results[i] = replace(results[i], collection_id=col_id, collection_name=col_name)
+
+
+async def _trash_unmatched_outputs(
+    request: AgentBatchRequest,
+    unmatched_outputs: Sequence[lumen_agent_threads.AgentGeneratedOutput],
+) -> tuple[str, ...]:
+    if not request.trash_unmatched or not unmatched_outputs:
+        return ()
+    trashed: list[str] = []
+    for out in unmatched_outputs:
+        target = out.workflow_id or out.media_id
+        await media_trash.trash_media_service(
+            target,
+            profile=request.profile_name,
+            project_id=request.project_id,
+            route="agent.batch.trash_unmatched",
+        )
+        trashed.append(out.media_id)
+    return tuple(trashed)
+
+
+def _build_item_result_from_match(
+    item: AgentBatchItem,
+    turn_res: lumen_agent_chat.AgentSayResult,
+    out: lumen_agent_threads.AgentGeneratedOutput,
+    score: float,
+    method: MatchMethod,
+) -> AgentBatchItemResult:
+    return AgentBatchItemResult(
+        item_id=item.id,
+        prompt=item.prompt,
+        status="matched",
+        thread_id=turn_res.thread_id,
+        turn_id=turn_res.turn_id,
+        media_id=out.media_id,
+        workflow_id=out.workflow_id,
+        media_type=out.media_type,
+        aspect_ratio=out.aspect_ratio,
+        model=out.model or out.model_key,
+        generated_prompt=out.prompt,
+        match_score=score,
+        match_method=method,
+    )
+
+
+def _record_chunk_outcomes(
+    chunk: Sequence[AgentBatchItem],
+    offset: int,
+    turn_res: lumen_agent_chat.AgentSayResult,
+    matched: dict[int, tuple[lumen_agent_threads.AgentGeneratedOutput, float, MatchMethod]],
+    results: list[AgentBatchItemResult],
+) -> None:
+    for local_idx, item in enumerate(chunk):
+        global_idx = offset + local_idx
+        if local_idx in matched:
+            out, score, method = matched[local_idx]
+            results[global_idx] = _build_item_result_from_match(item, turn_res, out, score, method)
+        elif turn_res.status == "awaiting_approval":
+            results[global_idx] = AgentBatchItemResult(
+                item_id=item.id,
+                prompt=item.prompt,
+                status="awaiting_approval",
+                thread_id=turn_res.thread_id,
+                turn_id=turn_res.turn_id,
+                error="Halted: Flow Agent requested credit approval.",
+            )
+        elif turn_res.status in ("error", "cancelled"):
+            results[global_idx] = AgentBatchItemResult(
+                item_id=item.id,
+                prompt=item.prompt,
+                status="failed",
+                thread_id=turn_res.thread_id,
+                turn_id=turn_res.turn_id,
+                error=f"Agent turn {turn_res.status} ({turn_res.turn_state}).",
+            )
+        else:
+            results[global_idx] = AgentBatchItemResult(
+                item_id=item.id,
+                prompt=item.prompt,
+                status="unmatched",
+                thread_id=turn_res.thread_id,
+                turn_id=turn_res.turn_id,
+                error="No matching image output returned by Flow Agent.",
+            )
+
+
+def _compute_summary_and_status(
+    results: Sequence[AgentBatchItemResult],
+    unmatched_outputs: Sequence[lumen_agent_threads.AgentGeneratedOutput],
+    trashed_unmatched_ids: Sequence[str],
+    pending_permissions: Sequence[lumen_agent_threads.AgentPermissionRequest],
+) -> tuple[AgentBatchStatus, AgentBatchSummary]:
+    matched_n = sum(1 for r in results if r.status == "matched")
+    unmatched_n = sum(1 for r in results if r.status == "unmatched")
+    failed_n = sum(1 for r in results if r.status == "failed")
+    awaiting_n = sum(1 for r in results if r.status == "awaiting_approval")
+    skipped_n = sum(1 for r in results if r.status == "skipped")
+    summary = AgentBatchSummary(
+        total=len(results),
+        matched=matched_n,
+        unmatched_items=unmatched_n,
+        failed=failed_n,
+        awaiting_approval=awaiting_n,
+        skipped=skipped_n,
+        downloaded=sum(1 for r in results if r.downloaded_path is not None),
+        renamed=sum(1 for r in results if r.renamed_title is not None),
+        organized=sum(1 for r in results if r.collection_id is not None),
+        unmatched_outputs=len(unmatched_outputs),
+        trashed_unmatched=len(trashed_unmatched_ids),
+    )
+    if pending_permissions or awaiting_n > 0:
+        status: AgentBatchStatus = "awaiting_approval"
+    elif matched_n == len(results) and results:
+        status = "completed"
+    elif matched_n > 0:
+        status = "partial"
+    else:
+        status = "failed"
+    return status, summary
+
+
+def _build_turn_plan(
+    request: AgentBatchRequest,
+    resolved_mode: ResolvedBatchMode,
+) -> list[tuple[int, tuple[AgentBatchItem, ...], str, tuple[str, ...], tuple[str, ...]]]:
+    if resolved_mode == "single-turn":
+        shared_refs, shared_chars = _item_effective_bindings(
+            request.items[0],
+            shared_refs=request.refs,
+            shared_characters=request.characters,
+        )
+        return [
+            (
+                offset,
+                chunk,
+                build_chunk_prompt(
+                    chunk,
+                    default_model=request.default_model,
+                    default_aspect=request.default_aspect,
+                ),
+                shared_refs,
+                shared_chars,
+            )
+            for offset, chunk in chunk_items(request.items, chunk_size=request.chunk_size)
+        ]
+    plan: list[tuple[int, tuple[AgentBatchItem, ...], str, tuple[str, ...], tuple[str, ...]]] = []
+    for idx, item in enumerate(request.items):
+        refs, chars = _item_effective_bindings(
+            item, shared_refs=request.refs, shared_characters=request.characters
+        )
+        prompt = build_per_item_prompt(
+            item, default_model=request.default_model, default_aspect=request.default_aspect
+        )
+        plan.append((idx, (item,), prompt, refs, chars))
+    return plan
+
+
+# ---------------------------------------------------------------------------
+# Public async orchestrator
+# ---------------------------------------------------------------------------
+
+
+def _validate_batch_request(request: AgentBatchRequest) -> ResolvedBatchMode:
+    if not request.items:
+        raise ConfigurationError(detail="Batch must contain at least one item.")
+    try:
+        lumen_agent_chat.validate_spend_options(
+            approve_spend=request.approve_spend,
+            max_credits=request.max_credits,
+        )
+        if request.chunk_size < MIN_CHUNK_SIZE or request.chunk_size > MAX_CHUNK_SIZE:
+            msg = f"--chunk-size must be between {MIN_CHUNK_SIZE} and {MAX_CHUNK_SIZE}."
+            raise ValueError(msg)
+        return resolve_batch_mode(
+            request.items,
+            mode=request.mode,
+            separate_threads=request.separate_threads,
+            shared_refs=request.refs,
+            shared_characters=request.characters,
+        )
+    except ValueError as exc:
+        raise ConfigurationError(detail=str(exc)) from exc
+
+
+# This is made by Lumen.
+async def run_agent_batch(
+    profile_dir: Path,
+    request: AgentBatchRequest,
+    *,
+    settings: Settings | None = None,
+) -> AgentBatchResult:
+    """Execute a multi-image Flow Agent batch workflow with matching and housekeeping."""
+    resolved_mode = _validate_batch_request(request)
+    resolved_settings = settings or get_settings()
+    turn_plan = _build_turn_plan(request, resolved_mode)
+
+    results: list[AgentBatchItemResult] = [
+        AgentBatchItemResult(
+            item_id=item.id,
+            prompt=item.prompt,
+            status="skipped",
+            error="Halted: prior turn requires credit approval.",
+        )
+        for item in request.items
+    ]
+    unmatched_all: list[lumen_agent_threads.AgentGeneratedOutput] = []
+    pending_perms: list[lumen_agent_threads.AgentPermissionRequest] = []
+    seen_media_ids: set[str] = set()
+    thread_ids: list[str] = []
+    turn_ids: list[str] = []
+    active_thread_id: str | None = request.thread_id
+    credits_approved_total = 0
+
+    for offset, chunk, prompt, refs, chars in turn_plan:
+        remaining = max(0, request.max_credits - credits_approved_total)
+        turn_approve = request.approve_spend and remaining > 0
+        say_req = lumen_agent_chat.AgentSayRequest(
+            prompt=prompt,
+            project_id=request.project_id,
+            thread_id=None if request.separate_threads else active_thread_id,
+            refs=refs,
+            characters=chars,
+            approve_spend=turn_approve,
+            max_credits=remaining if turn_approve else 0,
+            timeout_s=request.timeout_s,
+        )
+        turn_res = await lumen_agent_chat.say_agent(
+            profile_dir, say_req, settings=resolved_settings
+        )
+        credits_approved_total += turn_res.credits_approved
+        if turn_res.thread_id not in thread_ids:
+            thread_ids.append(turn_res.thread_id)
+        if not request.separate_threads:
+            active_thread_id = turn_res.thread_id
+        if turn_res.turn_id:
+            turn_ids.append(turn_res.turn_id)
+
+        turn_outputs = _extract_turn_image_outputs(turn_res, seen_media_ids=seen_media_ids)
+        matched, unmatched = match_outputs_to_items(chunk, turn_outputs)
+        unmatched_all.extend(unmatched)
+        _record_chunk_outcomes(chunk, offset, turn_res, matched, results)
+
+        if turn_res.status == "awaiting_approval":
+            pending_perms.extend(turn_res.pending_permissions)
+            break
+
+    await _download_matched_items(profile_dir, request, results, settings=resolved_settings)
+    await _rename_matched_items(profile_dir, request, results, settings=resolved_settings)
+    await _organize_matched_items(profile_dir, request, results, settings=resolved_settings)
+    trashed_ids = await _trash_unmatched_outputs(request, unmatched_all)
+
+    status, summary = _compute_summary_and_status(
+        results, unmatched_all, trashed_ids, pending_perms
+    )
+    return AgentBatchResult(
+        status=status,
+        project_id=request.project_id,
+        thread_id=thread_ids[0] if thread_ids else request.thread_id,
+        thread_ids=tuple(thread_ids),
+        turn_ids=tuple(turn_ids),
+        mode_used=resolved_mode,
+        items=tuple(results),
+        unmatched_outputs=tuple(unmatched_all),
+        trashed_unmatched_ids=trashed_ids,
+        pending_permissions=tuple(pending_perms),
+        credits_approved=credits_approved_total,
+        summary=summary,
+    )
