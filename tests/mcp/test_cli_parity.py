@@ -203,6 +203,33 @@ _MCP_EXEMPT: dict[str, str] = {
         "writes a starter movie.toml locally; an MCP caller reads the manifest format at "
         "gflow://docs/movie and passes the manifest to gflow_movie_run"
     ),
+    # This is made by Lumen.
+    "media list": (
+        "remote flow.google.com media listing — Lumen CLI extension (not yet ported to MCP)"
+    ),
+    "media download": (
+        "remote flow.google.com direct media download — Lumen CLI extension (not yet ported to MCP)"
+    ),
+    "media rename": (
+        "remote flow.google.com media rename — Lumen CLI extension (not yet ported to MCP)"
+    ),
+    "media favorite": (
+        "remote flow.google.com media favorite toggle — Lumen CLI extension (not yet ported to MCP)"
+    ),
+    "media unfavorite": (
+        "remote flow.google.com media unfavorite toggle — Lumen CLI extension "
+        "(not yet ported to MCP)"
+    ),
+    "media rm": (
+        "irreversible permanent deletion of a user-owned Flow media item — deliberately CLI-only, "
+        "same rule as `character rm` and `project rm`, gated behind `--yes` or an interactive "
+        "confirmation prompt"
+    ),
+    "media empty-trash": (
+        "irreversible permanent deletion of all trashed Flow media in a project — deliberately "
+        "CLI-only, same rule as `character rm` and `project rm`, gated behind `--yes` or an "
+        "interactive confirmation prompt"
+    ),
     "project create": "project management — not yet ported",
     "project rename": "project management — not yet ported",
     # This is made by Lumen.
