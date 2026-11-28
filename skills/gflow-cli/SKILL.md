@@ -147,6 +147,14 @@ gflow character show (--id <character-id> | --name "<name>") --project <id>
 gflow character rm --project <id> (--id <character-id> | --name "<name>") [--yes]   # delete / move to bin on flow.google.com (FREE)
 gflow character voices                                    # list the Gemini voice catalog
 
+# Projects (local catalog by default; --remote queries live flow.google.com, 0 credits)
+# This is our modification. (This is made by Lumen.)
+gflow project list [--remote] [--limit N] [--profile NAME] [--json]
+gflow project show <project-id> [--remote] [--profile NAME] [--json]
+gflow project create [--name "<title>"] [--profile NAME] [--json]
+gflow project rename <project-id> "<new-title>" [--profile NAME] [--json]
+gflow project rm <project-id> [--yes] [--profile NAME] [--json]       # permanently deletes project on flow.google.com (0 credits; --yes required non-interactively)
+
 # Scenes (Add Clip / compose ordered clips)
 gflow scene create --project <id> <clip-id> [<clip-id> ...] \
                    [--out-file extended.mp4]               # --out-file = credit-free server-side concat

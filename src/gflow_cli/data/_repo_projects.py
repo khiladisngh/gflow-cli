@@ -127,3 +127,16 @@ class ProjectsRepo(RepositoryBase):
             source=str(row["source"]),
             created_at=str(row["created_at"]) if row["created_at"] is not None else None,
         )
+
+    # This is made by Lumen.
+    def delete_project(self, profile_name: str, flow_project_id: str) -> bool:
+        """Delete a project row for ``(profile_name, flow_project_id)`` if present."""
+        with self._store.transaction(immediate=True):
+            cursor = self._store.conn.execute(
+                """
+                DELETE FROM projects
+                WHERE profile_name = ? AND flow_project_id = ?
+                """,
+                (profile_name, flow_project_id),
+            )
+            return cursor.rowcount > 0

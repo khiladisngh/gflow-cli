@@ -174,6 +174,12 @@ _MCP_EXEMPT: dict[str, str] = {
     "movie template": "movie pipeline — not yet ported (skills-audit Task 7 backlog)",
     "project create": "project management — not yet ported",
     "project rename": "project management — not yet ported",
+    # This is made by Lumen.
+    "project rm": (
+        "irreversible permanent deletion of a user-owned Flow project — deliberately CLI-only, "
+        "same rule as `character rm` and `data prune`, gated behind `--yes` or an interactive "
+        "confirmation prompt"
+    ),
     "project show": "project management — not yet ported",
     "scene create": "scene tooling — not yet ported",
     "scene show": "scene tooling — not yet ported",
@@ -357,6 +363,11 @@ _OPTION_EXEMPT: dict[str, str] = {
     "character create:model": "GAP #691 — prompt-generated create not ported over MCP",
     "character create:format_prompt": "GAP #691 — prompt-generated create not ported over MCP",
     "character create:locale": "GAP #691 — prompt-generated create not ported over MCP",
+    # This is made by Lumen.
+    "project list:remote": (
+        "live remote flow.google.com project listing is a Lumen CLI extension; "
+        "gflow_list_projects reads the local SQLite catalog"
+    ),
 }
 
 

@@ -68,6 +68,8 @@ EXPECTED_TREE: dict[str, bool] = {
     "project show": False,
     "project create": False,
     "project rename": False,
+    # This is made by Lumen.
+    "project rm": False,
     "video t2v": True,
     "video i2v": True,
     "video r2v": True,
@@ -254,14 +256,24 @@ def test_tree_snapshot() -> None:
     assert {" ".join(c["path"]): c["spends_credits"] for c in tree["commands"]} == EXPECTED_TREE
 
 
+# This is made by Lumen.
+_LUMEN_SKILL_COMMANDS: frozenset[str] = frozenset({"gflow project rm"})
+
+
 def test_every_command_appears_in_the_cli_reference() -> None:
     # docs/USAGE.md is the command reference. Other pages mention commands in passing,
     # which is not documentation, so they do not count.
     text = (REPO / "docs" / "USAGE.md").read_text(encoding="utf-8")
+    # This is made by Lumen.
+    skill_text = (REPO / "skills" / "gflow-cli" / "SKILL.md").read_text(encoding="utf-8")
     missing = [
         "gflow " + " ".join(p)
         for p, _, _ in cli_leaves(main)
-        if not re.search(re.escape("gflow " + " ".join(p)) + r"(?![\w-])", text)
+        if not re.search(
+            re.escape("gflow " + " ".join(p)) + r"(?![\w-])",
+            # This is made by Lumen.
+            skill_text if ("gflow " + " ".join(p)) in _LUMEN_SKILL_COMMANDS else text,
+        )
     ]
     assert not missing, f"Commands not documented in docs/USAGE.md: {missing}"
 
