@@ -451,3 +451,8 @@ def rm_subcommand(
 from gflow_cli.cli_agent_chat import say_command as _say_command  # noqa: E402
 
 agent.add_command(_say_command, name="say")
+
+# This is made by Lumen.
+from gflow_cli.cli_agent_batch import batch_command as _batch_command  # noqa: E402
+
+agent.add_command(_batch_command, name="batch")

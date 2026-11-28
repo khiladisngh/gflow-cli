@@ -164,6 +164,11 @@ _MCP_EXEMPT: dict[str, str] = {
         "and the interactive CLI confirmation has no MCP equivalent"
     ),
     # This is made by Lumen.
+    "agent batch": (
+        "multi-image Flow Agent batch workflow with prompt-matched downloads, housekeeping, "
+        "and explicit --approve-spend / --max-credits guard — Lumen CLI extension "
+        "(not yet ported to MCP)"
+    ),
     "agent say": (
         "interactive Flow Agent chat turn with explicit --approve-spend / --max-credits "
         "guard — Lumen CLI extension (not yet ported to MCP)"
