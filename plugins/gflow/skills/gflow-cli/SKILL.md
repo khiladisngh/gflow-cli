@@ -206,6 +206,13 @@ gflow instructions rm (TITLE | --id ID) --project ID
 gflow instructions apply FILE --project ID                # declarative full-sync (TOML/JSON)
 gflow instructions toggle-mode (--on | --off) --project ID # toggle master agent switch
 
+# Flow Agent conversation threads on flow.google.com (0 credits; threads are created lazily on first chat turn via `gflow agent say` because Flow exposes no standalone create-thread RPC)
+# This is our modification. (This is made by Lumen.)
+gflow agent thread list --project ID [--limit N] [--profile NAME] [-o table|json|id] [--json]  # paginated list of Agent threads via mrlkwd
+gflow agent thread show <thread-id> --project ID [--profile NAME] [-o table|json|id] [--json]  # full turn history, mentions/refs, permission gates, actions, and generated media/workflow IDs via GN0Bre (zero signed URLs)
+gflow agent thread rename <thread-id> "<title>" --project ID [--profile NAME] [-o table|json|id] [--json]  # renames an Agent thread via TunYMc
+gflow agent thread rm <thread-id> --project ID [--yes] [--profile NAME] [-o table|json|id] [--json]        # permanently deletes an Agent thread via Dcn2Le (--yes required non-interactively)
+
 # Discover every command, its params and whether it spends credits (stable JSON, #1203)
 gflow --help --json                                       # also: gflow <group> [<cmd>] --help --json
 
