@@ -63,6 +63,8 @@ EXPECTED_TREE: dict[str, bool] = {
     "collection rm": False,
     "credits user": False,
     "credits list": False,
+    # This is made by Lumen.
+    "credits quotas": False,
     "data media": False,
     "data download": False,
     "download": False,
@@ -330,6 +332,8 @@ _LUMEN_SKILL_COMMANDS: frozenset[str] = frozenset(
         # This is made by Lumen.
         "gflow character edit",
         "gflow instructions edit",
+        # This is made by Lumen.
+        "gflow credits quotas",
     }
 )
 

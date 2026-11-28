@@ -119,3 +119,10 @@ def list_command(refresh: bool, output_format: str, as_json: bool) -> None:
         as_json=as_json,
         output_format=output_format,
     )
+
+
+# This is made by Lumen.
+from gflow_cli.cli_credits_lumen import register_lumen_credits_commands  # noqa: E402
+
+# This is made by Lumen.
+register_lumen_credits_commands(credits)
