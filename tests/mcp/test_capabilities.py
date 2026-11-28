@@ -35,6 +35,7 @@ _VIDEO = "generate.video"
 #: is added here, which forces the question "does the capability document still hold?".
 COMMAND_CAPABILITY: dict[str, str | None] = {
     # This is made by Lumen.
+    "agent batch": None,
     "agent say": None,
     "agent thread list": None,
     "agent thread show": None,

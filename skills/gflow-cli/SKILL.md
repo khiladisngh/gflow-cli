@@ -202,6 +202,13 @@ gflow agent say "<prompt>" --project ID [--thread THREAD_ID] [--ref PATH_OR_UUID
                 [--character NAME_OR_ID]... [--collection ID_OR_NAME] \
                 [--approve-spend --max-credits N] [--download DIR] [--timeout 180] \
                 [--profile NAME] [-o table|json|id] [--json]  # sends an Agent turn via WebChannel with {ref}/{refN} & @Character mentions, returns before/after Zzl0ze workspace diff; credit gates are refused by default (0 credits unless --approve-spend --max-credits N is passed)
+gflow agent batch --project ID (--file MANIFEST.json|toml | --prompt "<text>"...) \
+                  [--mode auto|single-turn|per-item] [--chunk-size 1..8] [--thread THREAD_ID] \
+                  [--separate-threads] [--model "Nano Banana 2.1"] [--aspect 16:9|9:16|1:1] \
+                  [--ref PATH_OR_UUID]... [--character NAME_OR_ID]... [--out DIR] \
+                  [--rename-outputs] [--collection NAME_OR_ID] [--trash-unmatched] \
+                  [--approve-spend --max-credits N] [--timeout 240] [--report FILE.json] \
+                  [--profile NAME] [-o table|json|id] [--json]  # multi-image Flow Agent batch workflow with optimal prompt-matched downloads, automated rename/collection/trash housekeeping, and fail-closed cumulative credit guarding (0 credits default on Nano Banana 2.1)
 gflow agent thread list --project ID [--limit N] [--profile NAME] [-o table|json|id] [--json]  # paginated list of Agent threads via mrlkwd
 gflow agent thread show <thread-id> --project ID [--profile NAME] [-o table|json|id] [--json]  # full turn history, mentions/refs, permission gates, actions, and generated media/workflow IDs via GN0Bre (zero signed URLs)
 gflow agent thread rename <thread-id> "<title>" --project ID [--profile NAME] [-o table|json|id] [--json]  # renames an Agent thread via TunYMc
