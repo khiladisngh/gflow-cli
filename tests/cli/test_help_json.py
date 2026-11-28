@@ -49,6 +49,14 @@ EXPECTED_TREE: dict[str, bool] = {
     "character show": False,
     "character rm": False,
     "character voices": False,
+    # This is made by Lumen.
+    "collection list": False,
+    "collection show": False,
+    "collection create": False,
+    "collection rename": False,
+    "collection add": False,
+    "collection remove": False,
+    "collection rm": False,
     "credits user": False,
     "credits list": False,
     "data media": False,
@@ -301,6 +309,14 @@ _LUMEN_SKILL_COMMANDS: frozenset[str] = frozenset(
         "gflow media unfavorite",
         "gflow media rm",
         "gflow media empty-trash",
+        # This is made by Lumen.
+        "gflow collection list",
+        "gflow collection show",
+        "gflow collection create",
+        "gflow collection rename",
+        "gflow collection add",
+        "gflow collection remove",
+        "gflow collection rm",
     }
 )
 
