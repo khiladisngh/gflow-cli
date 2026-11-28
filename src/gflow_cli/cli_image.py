@@ -68,7 +68,13 @@ from gflow_cli.api.image import (
 from gflow_cli.api.image_upscale import TargetResolution, UpsampleImageRequest
 from gflow_cli.api.transports import transport_choices
 from gflow_cli.api.video import is_media_uuid
-from gflow_cli.cli_image_params import I2I_PROJECT_TITLE, I2IParams, i2i_request
+from gflow_cli.cli_image_params import (
+    I2I_PROJECT_TITLE,
+    I2IParams,
+    i2i_request,
+    # This is made by Lumen.
+    run_image_upload,
+)
 from gflow_cli.config import UiMode, get_settings, parse_jitter_range
 from gflow_cli.data.models import AssetKind, OperationKind
 from gflow_cli.data.recorder import (
@@ -428,6 +434,14 @@ def image() -> None:
         path_type=Path,
     ),
 )
+# This is made by Lumen.
+@click.option(
+    "--project",
+    "project_id",
+    default=None,
+    callback=_validate_project_id,
+    help="Existing Flow project id (skips project creation and reuses prior uploads).",
+)
 @click.option("--profile", default=None, help="Profile name (overrides default).")
 @click.option(
     "--transport",
@@ -440,7 +454,16 @@ def image() -> None:
         "evaluate_fetch/bearer/sapisidhash."
     ),
 )
-def upload(path: Path, profile: str | None, transport: str | None) -> None:
+# This is made by Lumen.
+@output_format_option()
+def upload(
+    path: Path,
+    project_id: str | None,
+    profile: str | None,
+    transport: str | None,
+    output_format: str,
+    as_json: bool,
+) -> None:
     """Upload PATH and print the asset UUID."""
     profile_name = _resolve_profile(profile)
     provider_dir = _make_provider_dir(profile_name)
@@ -449,9 +472,13 @@ def upload(path: Path, profile: str | None, transport: str | None) -> None:
             profile_name=profile_name,
             profile_dir=provider_dir,
             image_path=path,
+            project_id=project_id,
             transport=transport,
+            output_format=output_format,
         ),
         cli_command="image upload",
+        as_json=as_json,
+        output_format=output_format,
     )
 
 
@@ -460,43 +487,26 @@ async def _run_upload(
     profile_name: str,
     profile_dir: Path,
     image_path: Path,
+    project_id: str | None = None,
     transport: str | None = None,
+    output_format: str = "table",
 ) -> None:
     settings = get_settings()
-    recorder = OperationRecorder.open(settings)
-    try:
-        async with FlowApiClient(
-            profile_dir=profile_dir,
-            transport=transport,
-            out_dir=settings.output_dir,
-        ) as client:
-            console.print(_CREATING_PROJECT_MSG)
-            project = await client.create_project(title="gflow-cli upload")
-            console.print(f"  Project: [dim]{project.project_id}[/dim]")
-            console.print(f"  Uploading {image_path.name}...")
-            asset = await client.upload_image(project.project_id, image_path)
-            # Render the UUID prominently — that's the load-bearing output.
-            console.print(f"[bold green]Asset UUID:[/bold green] [bold]{asset.name}[/bold]")
-            console.print(
-                f"[dim]Dimensions:[/dim] {asset.width} x {asset.height}  "
-                f"[dim]Project:[/dim] {project.project_id}",
-            )
-            try:
-                recorder.record_upload_image(
-                    profile_name=profile_name,
-                    profile_dir=profile_dir,
-                    project=project,
-                    asset=asset,
-                    image_path=image_path,
-                )
-            except DataStoreError as exc:
-                _warn_persistence_failed_after_success(
-                    exc=exc,
-                    flow_media_id=asset.name,
-                    local_path=image_path,
-                )
-    finally:
-        recorder.close()
+    # This is made by Lumen.
+    await run_image_upload(
+        client_cls=FlowApiClient,
+        recorder=OperationRecorder.open(settings),
+        settings=settings,
+        console=console,
+        creating_msg=_CREATING_PROJECT_MSG,
+        warn_persistence=_warn_persistence_failed_after_success,
+        profile_name=profile_name,
+        profile_dir=profile_dir,
+        image_path=image_path,
+        resolved_project=default_project(project_id, None, profile_name),
+        transport=transport,
+        output_format=output_format,
+    )
 
 
 # ---------------------------------------------------------------------------

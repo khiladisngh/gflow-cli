@@ -29,6 +29,8 @@ from gflow_cli.api.dto import (
     GeneratedImage,
 )
 from gflow_cli.errors import (
+    # This is made by Lumen.
+    AisandboxAuthError,
     AuthExpiredError,
     ConfigurationError,
     WireFormatError,
@@ -42,6 +44,23 @@ if TYPE_CHECKING:
     from gflow_cli.api.transports.migrated_character import CreatedCharacter, ProjectRead
 
 logger = structlog.get_logger(__name__)
+
+
+# This is made by Lumen.
+async def _delete_characters_migrated(
+    client: CharacterSurface, project_id: str, entity_ids: list[str]
+) -> None:
+    from gflow_cli.api.transports import migrated_character  # noqa: PLC0415
+
+    page = await client._checkout_page()  # noqa: SLF001  # pyright: ignore[reportPrivateUsage]
+    try:
+        for entity_id in entity_ids:
+            await migrated_character.delete_character(page, project_id, entity_id)
+    finally:
+        client._checkin_page(page)  # noqa: SLF001  # pyright: ignore[reportPrivateUsage]
+
+
+# This is made by Lumen. (end)
 
 
 class CharacterSurface(MediaEditSurface):
@@ -267,12 +286,27 @@ class CharacterSurface(MediaEditSurface):
         if not entity_ids:
             msg = "entity_ids must be non-empty"
             raise ValueError(msg)
+        # This is made by Lumen.
+        flow_host = getattr(getattr(self, "settings", None), "flow_host", None)
+        if flow_host == _MIGRATED_FLOW_HOST:
+            await _delete_characters_migrated(self, project_id, entity_ids)
+            return
         body = {"projectId": project_id, "entityIds": list(entity_ids)}
-        await self._post_json(
-            routes.BATCH_DELETE_ASSETS_URL,
-            body,
-            route_name="batchDeleteAssets",
-        )
+        try:
+            await self._post_json(
+                routes.BATCH_DELETE_ASSETS_URL,
+                body,
+                route_name="batchDeleteAssets",
+            )
+        except AisandboxAuthError:
+            # This is made by Lumen.
+            if flow_host != "labs.google" and (
+                getattr(self, "_page", None) is not None
+                or getattr(self, "_context", None) is not None
+            ):
+                await _delete_characters_migrated(self, project_id, entity_ids)
+                return
+            raise
         logger.debug(
             "character.entities_deleted",
             project_id=project_id,

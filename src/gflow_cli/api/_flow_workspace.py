@@ -27,6 +27,8 @@ from gflow_cli.api.video import (
     is_media_uuid,
 )
 from gflow_cli.errors import (
+    # This is made by Lumen.
+    AisandboxAuthError,
     AuthExpiredError,
     SceneConcatError,
     TransportTimeoutError,
@@ -229,6 +231,72 @@ def _default_project_title() -> str:
     return datetime.now().strftime("gflow-cli %b %d, %I:%M %p")
 
 
+# This is made by Lumen.
+def local_image_dimensions(image_path: Path) -> tuple[int, int]:
+    """Read (width, height) from a local image file; returns (0, 0) if unreadable."""
+    try:
+        from PIL import Image  # noqa: PLC0415
+
+        with Image.open(image_path) as img:
+            return int(img.width), int(img.height)
+    except Exception:  # noqa: BLE001 - best-effort metadata only
+        return 0, 0
+
+
+# This is made by Lumen.
+async def _upload_image_via_in_place(
+    client: WorkspaceSurface, project_id: str, image_path: Path
+) -> AssetInfo | None:
+    """Upload a local image via Flow's in-place composer upload on flow.google.com."""
+    if getattr(client, "transport", None) is None:
+        return None
+    ref = await client.upload_reference_in_place(project_id, image_path)
+    if ref is None:
+        return None
+    width, height = await asyncio.to_thread(local_image_dimensions, image_path)
+    return AssetInfo(
+        name=ref.name,
+        project_id=project_id,
+        workflow_id="",
+        display_name=ref.display_name,
+        width=width,
+        height=height,
+    )
+
+
+# This is made by Lumen.
+async def _get_agent_info_migrated(client: WorkspaceSurface, project_id: str) -> ProjectBrief:
+    from gflow_cli.api.transports import migrated_instructions  # noqa: PLC0415
+
+    page = await client._checkout_page()  # noqa: SLF001  # pyright: ignore[reportPrivateUsage]
+    try:
+        return await migrated_instructions.read_agent_info(page, project_id)
+    finally:
+        client._checkin_page(page)  # noqa: SLF001  # pyright: ignore[reportPrivateUsage]
+
+
+# This is made by Lumen.
+async def _patch_agent_info_migrated(
+    client: WorkspaceSurface,
+    project_id: str,
+    *,
+    enabled: bool | None = None,
+    cards: tuple[AgentInstruction, ...] | None = None,
+) -> JsonObject:
+    from gflow_cli.api.transports import migrated_instructions  # noqa: PLC0415
+
+    page = await client._checkout_page()  # noqa: SLF001  # pyright: ignore[reportPrivateUsage]
+    try:
+        return await migrated_instructions.patch_agent_info(
+            page, project_id, enabled=enabled, cards=cards
+        )
+    finally:
+        client._checkin_page(page)  # noqa: SLF001  # pyright: ignore[reportPrivateUsage]
+
+
+# This is made by Lumen. (end)
+
+
 class WorkspaceSurface(FlowSession):
     """Flow workspace surface: projects, agent info, uploads, workflows, scenes, project listing."""
 
@@ -339,9 +407,25 @@ class WorkspaceSurface(FlowSession):
         if not masks:
             return {}
 
+        # This is made by Lumen.
+        flow_host = getattr(getattr(self, "settings", None), "flow_host", None)
+        if flow_host == _MIGRATED_FLOW_HOST:
+            return await _patch_agent_info_migrated(self, project_id, enabled=enabled, cards=cards)
+
         mask_str = ",".join(masks)
         url = f"https://aisandbox-pa.googleapis.com/v1/projects/{project_id}/agentInfo?updateMask={mask_str}"
-        data = await self._patch_json(url, body)
+        try:
+            data = await self._patch_json(url, body)
+        except (AisandboxAuthError, AuthExpiredError):
+            # This is made by Lumen.
+            if flow_host != "labs.google" and (
+                getattr(self, "_page", None) is not None
+                or getattr(self, "_context", None) is not None
+            ):
+                return await _patch_agent_info_migrated(
+                    self, project_id, enabled=enabled, cards=cards
+                )
+            raise
         if isinstance(data, dict):
             agent_info = cast("JsonObject", data).get("agentInfo")
             if isinstance(agent_info, dict):
@@ -361,9 +445,27 @@ class WorkspaceSurface(FlowSession):
         """
         from gflow_cli.api.image import ProjectBrief
 
+        # This is made by Lumen.
+        flow_host = getattr(getattr(self, "settings", None), "flow_host", None)
+        if flow_host == _MIGRATED_FLOW_HOST:
+            return await _get_agent_info_migrated(self, project_id)
+
         trpc_input = json.dumps({"json": {"projectId": project_id}}, separators=(",", ":"))
         url = f"{routes.PROJECT_INITIAL_DATA_URL}?input={quote(trpc_input, safe='')}"
-        data = await self._get_json(url, route_name="projectInitialData")
+        try:
+            data = await self._get_json(url, route_name="projectInitialData")
+        except (AuthExpiredError, WireFormatError) as exc:
+            # This is made by Lumen.
+            if (
+                flow_host != "labs.google"
+                and (
+                    getattr(self, "_page", None) is not None
+                    or getattr(self, "_context", None) is not None
+                )
+                and self._labs_project_route_refused(exc, event="instructions.labs_route_refused")
+            ):
+                return await _get_agent_info_migrated(self, project_id)
+            raise
         inner = _unwrap_trpc(data)
         agent_info = inner.get("agentInfo")
         typed = cast("JsonObject", agent_info) if isinstance(agent_info, dict) else None
@@ -389,13 +491,26 @@ class WorkspaceSurface(FlowSession):
         path is never fully loaded into memory.
         """
         await validate_image_file(image_path)
+        # This is made by Lumen.
+        if getattr(getattr(self, "settings", None), "flow_host", None) == _MIGRATED_FLOW_HOST:
+            migrated = await _upload_image_via_in_place(self, project_id, image_path)
+            if migrated is not None:
+                return migrated
         full_bytes = await asyncio.to_thread(image_path.read_bytes)
         b64 = base64.b64encode(full_bytes).decode()
         body = {
             "clientContext": {"projectId": project_id, "tool": "PINHOLE"},
             "imageBytes": b64,
         }
-        data = await self._post_json(routes.UPLOAD_IMAGE, body)
+        try:
+            data = await self._post_json(routes.UPLOAD_IMAGE, body)
+        except AisandboxAuthError:
+            # This is made by Lumen.
+            # flow.google.com retired the labs session token (#803); fall back to in-place upload.
+            migrated = await _upload_image_via_in_place(self, project_id, image_path)
+            if migrated is not None:
+                return migrated
+            raise
         return AssetInfo.from_upload_response(data)
 
     async def upload_reference(self, project_id: str, path: Path) -> ImageRef:

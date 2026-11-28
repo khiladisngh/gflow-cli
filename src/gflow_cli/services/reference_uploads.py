@@ -90,6 +90,14 @@ async def generate_reusing_uploads(
     return await generate(request), request
 
 
+# This is made by Lumen.
+def recorded_upload(
+    recorder: OperationRecorder, profile_name: str, path: Path, project_id: str
+) -> ImageRef | None:
+    """Public alias for checking whether ``path`` is already uploaded in ``project_id``."""
+    return _recorded_upload(recorder, profile_name, path, project_id)
+
+
 def _recorded_upload(
     recorder: OperationRecorder, profile_name: str, path: Path, project_id: str
 ) -> ImageRef | None:

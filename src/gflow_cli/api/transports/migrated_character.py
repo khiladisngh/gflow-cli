@@ -107,6 +107,9 @@ VOICE_DIALOG = "mat-dialog-container"
 VOICE_SEARCH = "input.search-input"
 VOICE_OPTION = "[role='option']"
 VOICE_CONFIRM = "button[class*='detail-add']"
+# This is made by Lumen.
+#: Header "Move to bin" button on the character edit page (fires rzMKMb with entity_info.archived).
+HEADER_DELETE = "flow-character-edit-header button:has(mat-icon:text-is('delete'))"
 #: Reads lag writes by seconds (up to about 60 s measured); a decision-driving re-read
 #: polls this long, with margin.
 READ_SETTLE_S = 90.0
@@ -209,6 +212,10 @@ def _character(row: object, payload: object, rpcid: str = PROJECT_READ_RPC) -> C
     cells = _list(row) or []
     project, entity, info = _character_row_header(cells, payload, rpcid)
     if info[0] != 1:
+        return None
+    # This is made by Lumen.
+    # Archived ("Move to bin") characters carry True at info[4] in Zzl0ze slot 5.
+    if len(info) > 4 and info[4] is True:
         return None
     parts = _character_parts(info, payload, rpcid)
     workflow_ids = _workflow_ids(parts, payload, rpcid)
@@ -1166,8 +1173,43 @@ async def create_from_files(
         raise
 
 
+# This is made by Lumen.
+async def delete_character(page: Page, project_id: str, entity_id: str) -> None:
+    """Move a character to the bin on flow.google.com via the character header delete button.
+
+    Clicking ``HEADER_DELETE`` sends ``rzMKMb`` with field mask ``entity_info.archived``
+    and returns to ``/project/{project_id}``. FREE — no credits.
+    """
+    await _open_editor(page, project_id, entity_id)
+    btn = page.locator(HEADER_DELETE).first
+    await btn.wait_for(state="visible", timeout=15_000)
+
+    async def trigger() -> None:
+        await btn.click()
+
+    got = await _rpc_replies(page, (PATCH_RPC,), trigger, timeout_s=30.0)
+    if (refusal := _refused(got, PATCH_RPC)) is not None:
+        raise _refusal_error(PATCH_RPC, refusal)
+    if PATCH_RPC in got:
+        log.info("migrated.character_deleted", project_id=project_id, entity_id=entity_id)
+        return
+    # Reply missed: re-read project to verify the entity is archived/gone.
+    project_read = await read_project(page, project_id)
+    if any(c.entity_id == entity_id for c in project_read.characters):
+        raise _drift(
+            None,
+            f"delete button clicked for {entity_id} but character is still present",
+            PATCH_RPC,
+        )
+    log.info("migrated.character_deleted_verified", project_id=project_id, entity_id=entity_id)
+
+
+# This is made by Lumen. (end)
+
+
 __all__ = [
     "CREATE_RPC",
+    "HEADER_DELETE",
     "PATCH_RPC",
     "PROJECT_READ_RPC",
     "UPLOAD_RPC",
@@ -1176,6 +1218,7 @@ __all__ = [
     "bound_upload",
     "create_from_files",
     "created_entity",
+    "delete_character",
     "parse_project_read",
     "patch_character",
     "read_project",
