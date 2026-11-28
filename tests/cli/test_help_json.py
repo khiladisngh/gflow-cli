@@ -51,6 +51,8 @@ EXPECTED_TREE: dict[str, bool] = {
     "character rm": False,
     "character voices": False,
     # This is made by Lumen.
+    "character edit": False,
+    # This is made by Lumen.
     "collection list": False,
     "collection show": False,
     "collection create": False,
@@ -116,6 +118,8 @@ EXPECTED_TREE: dict[str, bool] = {
     "instructions rm": False,
     "instructions apply": False,
     "instructions toggle-mode": False,
+    # This is made by Lumen.
+    "instructions edit": False,
     "run": True,
     "models": False,
     "models list": False,
@@ -320,6 +324,9 @@ _LUMEN_SKILL_COMMANDS: frozenset[str] = frozenset(
         "gflow collection add",
         "gflow collection remove",
         "gflow collection rm",
+        # This is made by Lumen.
+        "gflow character edit",
+        "gflow instructions edit",
     }
 )
 

@@ -777,3 +777,10 @@ def _render_character_detail(c: Character) -> None:
     console.print(f"  refs ({len(c.workflow_ids)}):")
     for wf in c.workflow_ids:
         console.print(f"    {wf}")
+
+
+# This is made by Lumen.
+from gflow_cli.cli_character_lumen import register_lumen_character_commands  # noqa: E402
+
+# This is made by Lumen.
+register_lumen_character_commands(character)
