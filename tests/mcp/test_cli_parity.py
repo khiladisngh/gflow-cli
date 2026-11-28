@@ -163,6 +163,31 @@ _MCP_EXEMPT: dict[str, str] = {
         "project character removal is CLI-only. The labs route is irreversible, "
         "and the interactive CLI confirmation has no MCP equivalent"
     ),
+    # This is made by Lumen.
+    "collection list": (
+        "remote flow.google.com collection listing — Lumen CLI extension (not yet ported to MCP)"
+    ),
+    "collection show": (
+        "remote flow.google.com collection detail — Lumen CLI extension (not yet ported to MCP)"
+    ),
+    "collection create": (
+        "remote flow.google.com collection creation — Lumen CLI extension (not yet ported to MCP)"
+    ),
+    "collection rename": (
+        "remote flow.google.com collection rename — Lumen CLI extension (not yet ported to MCP)"
+    ),
+    "collection add": (
+        "remote flow.google.com collection add/move items — Lumen CLI extension "
+        "(not yet ported to MCP)"
+    ),
+    "collection remove": (
+        "remote flow.google.com collection remove items to root — Lumen CLI extension "
+        "(not yet ported to MCP)"
+    ),
+    "collection rm": (
+        "collection deletion (ungroup or irreversible --delete-items cascade) on flow.google.com — "
+        "deliberately CLI-only, gated behind `--yes` or an interactive confirmation prompt"
+    ),
     # Not a gap: MCP models documentation as resources rather than a tool (#861, #1604, #1685).
     # `gflow://docs` lists the topic index, `gflow://docs/{topic}` serves each page, and
     # `gflow://docs/{topic}/{section}` serves one `##` section (split in `gflow_cli.mcp.resources`);
