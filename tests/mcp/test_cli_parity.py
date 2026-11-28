@@ -169,6 +169,11 @@ _MCP_EXEMPT: dict[str, str] = {
         "Lumen CLI extension (not yet ported to MCP)"
     ),
     # This is made by Lumen.
+    "credits quotas": (
+        "account entitlements, reset schedule, and per-model cost/status diagnostics on "
+        "flow.google.com — Lumen CLI extension (not yet ported to MCP)"
+    ),
+    # This is made by Lumen.
     "instructions edit": (
         "in-place single instruction-card update on flow.google.com — "
         "Lumen CLI extension (not yet ported to MCP)"
