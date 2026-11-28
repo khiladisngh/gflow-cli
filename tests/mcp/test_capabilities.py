@@ -75,6 +75,8 @@ COMMAND_CAPABILITY: dict[str, str | None] = {
     "character show": None,
     "character voices": None,
     # This is made by Lumen.
+    "character edit": None,
+    # This is made by Lumen.
     "collection list": None,
     "collection show": None,
     "collection create": None,
@@ -108,6 +110,8 @@ COMMAND_CAPABILITY: dict[str, str | None] = {
     "instructions list": None,
     "instructions rm": None,
     "instructions toggle-mode": None,
+    # This is made by Lumen.
+    "instructions edit": None,
     "mcp run": None,
     "mcp setup": None,
     "media restore": None,
