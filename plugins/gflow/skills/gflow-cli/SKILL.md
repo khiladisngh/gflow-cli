@@ -71,6 +71,8 @@ gflow auth logout                                         # delete a saved sessi
 # problem, do not loop on login); 11 = profile in use; 7 = unrecognised reply. Tier fields are null.
 gflow credits user [--profile NAME] [--refresh] [--json]
 gflow credits list [--refresh] [--json]                   # all saved profiles; --refresh renews signed-out sessions
+# This is our modification. (This is made by Lumen.)
+gflow credits quotas [--profile NAME] [--refresh] [--kind all|image|video] [--json]  # account tier/paygate/SKU, subscription vs top-up split, UTC reset time, per-model costs & operational status via nzlxg/HTrJv/yBhWQ (0 credits; Flow does not expose numeric daily image quota counters)
 
 # What this gflow can drive (no call to Flow; yes/no/partial/unknown per key, notes on partial).
 # cancel.server and idempotent_submit are "no": a submitted generation runs and may still be charged.

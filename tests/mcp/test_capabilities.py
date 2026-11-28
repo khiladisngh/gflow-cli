@@ -57,6 +57,8 @@ COMMAND_CAPABILITY: dict[str, str | None] = {
     "cancel": "abort.local",
     "credits user": "credits.balance",
     "credits list": "credits.balance",
+    # This is made by Lumen.
+    "credits quotas": "credits.balance",
     "auth": None,
     "auth list": None,
     "auth login": None,
