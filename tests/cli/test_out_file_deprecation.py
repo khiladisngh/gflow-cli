@@ -56,6 +56,10 @@ _OUT_FILE_ONLY = {
     "video transcribe",
     "video captions",
     "image pptx",
+    # This is made by Lumen.
+    "image edit",
+    "video camera",
+    "scene export",
 }
 
 
