@@ -138,6 +138,11 @@ COMMAND_CAPABILITY: dict[str, str | None] = {
     "project show": None,
     "scene create": None,  # credit-free server-side composition of existing clips
     "scene show": None,
+    # This is made by Lumen.
+    "scene list": None,
+    "scene edit": None,
+    "scene rm": None,
+    "scene export": None,
     "serve": None,
     "telemetry off": None,
     "telemetry on": None,

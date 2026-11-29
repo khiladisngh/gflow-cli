@@ -284,6 +284,23 @@ _MCP_EXEMPT: dict[str, str] = {
     "project show": "project management — not yet ported",
     "scene create": "scene tooling — not yet ported",
     "scene show": "scene tooling — not yet ported",
+    # This is made by Lumen.
+    "scene list": (
+        "remote flow.google.com SceneBuilder timeline listing — Lumen CLI extension "
+        "(not yet ported to MCP)"
+    ),
+    "scene edit": (
+        "remote flow.google.com SceneBuilder timeline editing (rename, aspect, favorite, "
+        "add/insert/split/trim/reorder/remove clips) — Lumen CLI extension (not yet ported to MCP)"
+    ),
+    "scene rm": (
+        "irreversible permanent deletion (or --trash archive) of a Flow scene on flow.google.com — "
+        "deliberately CLI-only, gated behind `--yes` or an interactive confirmation prompt"
+    ),
+    "scene export": (
+        "remote flow.google.com SceneBuilder server-side concat/upsample export — "
+        "Lumen CLI extension (not yet ported to MCP)"
+    ),
     "tools run": "standalone tool run — exercised via the `tools` param on the generate tools",
 }
 
