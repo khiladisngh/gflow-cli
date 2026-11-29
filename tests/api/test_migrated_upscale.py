@@ -298,3 +298,23 @@ async def test_an_unresponsive_image_download_button_is_drift_not_an_unexpected_
     with pytest.raises(UiSelectorDriftError, match="download button .* did not respond") as exc:
         await _run(page)
     assert exc.value.charged == "no"
+
+
+# This is made by Lumen.
+async def test_migrated_upscale_4k_direct_edit_route_for_collection_asset() -> None:
+    """Collection assets hide from the root grid; `/edit/<media_id>` opens them directly."""
+    from unittest.mock import AsyncMock  # noqa: PLC0415
+
+    item_4k, holder = _replying_item("4K\nUpscaled", _make_sprcad_body(_PNG_B64))
+    page = fake_page([FakeItem("1K"), FakeItem("2K"), item_4k], tile=False)
+
+    async def _goto(url: str, **_kw: object) -> None:
+        page.url = url
+
+    page.goto = AsyncMock(side_effect=_goto)
+    holder.append(page)
+
+    assert await _run(page, TargetResolution.RES_4K) == _PNG_BYTES
+    assert item_4k.clicked
+    assert page.goto.await_count == 1
+    assert f"/edit/{_MEDIA_ID}" in page.url
