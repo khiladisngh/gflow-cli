@@ -90,11 +90,22 @@ gflow generations purge --dry-run                          # preview gflow data 
 gflow image upload <path> [--project ID] [--json]         # → media id (both Flow hosts)
 gflow image t2i "<prompt>" [--model {nano2|nano2-lite|nano-pro|nano3|image4}] \
                             [--aspect {9:16|16:9|1:1|4:3|3:4}] \
-                            [-n 1..4] [--out DIR]
-gflow image i2i "<prompt>" --ref PATH_OR_UUID [--ref ...] [...same as t2i]
-gflow image generate "<prompt>" [--ref ...] [...]               # bridge: no --ref -> t2i, --ref -> i2i (#1193); --json adds "mode"
+                            [-n 1..4] [--character ID_OR_NAME]... [-i TEXT]... [--out DIR]
+gflow image i2i "<prompt>" --ref PATH_OR_UUID [--ref ...] \
+                            [--character ID_OR_NAME]... [-i TEXT]... [...same as t2i]
+                            # on flow.google.com supports mixed local + remote catalogued/uncatalogued media/workflow UUIDs (resolved via Zzl0ze/as29s), character by entity UUID or name alongside --ref, and per-call -i instructions (without mutating persistent project brief)
+gflow image generate "<prompt>" [--ref ...] [--character ...] [-i ...] [...]  # bridge: no --ref -> t2i, --ref -> i2i (#1193); --json adds "mode"
+gflow image edit <media-or-wf-uuid|path> --project ID [--prompt TEXT] \
+                 [--mask MASK.png] [--erase] [--annotate OVERLAY.png] \
+                 [--crop X,Y,W,H | --crop-aspect RATIO] [--ref PATH_OR_UUID]... \
+                 [--character ID_OR_NAME]... [-i TEXT]... [--model nano2|nano-pro|nano2-lite] \
+                 [--aspect 9:16|16:9|1:1|4:3|3:4] [-n 1..4] [--thinking-level low|medium|high] \
+                 [--out DIR | --out-file FILE] [--profile NAME] [-o table|json|id] [--json]
+                 # flow.google.com in-editor editing: server-side crop via sAVZzc (0 credits), generative edits via ogiZ0b (type=2 base image, 0 credits on nano2), masked inpainting/erase & RGBA annotation overlays via hidden maseQ upload; zero signed URLs in output; magic-byte verified downloads
 gflow image upscale <mediaId> --scale {2k|4k} [--project ID] [--out DIR] [--json]  # 4K is Ultra-only
-gflow image batch <manifest.tsv|manifest.json> [-n 1..4] [--aspect ...] [--out DIR]  # shared project, up to 5 prompts; refuses any row ref (exit 11, like any manifest error)
+gflow image batch <manifest.tsv|manifest.json> [--project ID] [--ref PATH_OR_UUID]... \
+                  [--character ID_OR_NAME]... [-i TEXT]... [-n 1..4] [--aspect ...] [--out DIR]
+                  # shared project, up to 5 prompts; runs via direct ogiZ0b on flow.google.com; refuses per-row ref fields in manifest (exit 11)
 gflow run --config <batch.json> [--project ID]            # JSON image batch; a row's "ref" may be "batch:N" (an earlier
                                                           # row's image, in place, no upload) or a local file (uploaded once);
                                                           # --project (or "project" in the config) reuses an existing project

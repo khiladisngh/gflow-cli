@@ -256,6 +256,11 @@ _MCP_EXEMPT: dict[str, str] = {
         "twin, gflow_doctor_composer (#1386), pinned by test_the_composer_probe_has_its_twin"
     ),
     "image batch": "batch pipelines — not yet ported",
+    # This is made by Lumen.
+    "image edit": (
+        "in-editor image editing (crop via sAVZzc, prompt/mask/erase/annotate via ogiZ0b) — "
+        "Lumen CLI extension (not yet ported to MCP)"
+    ),
     "image upload": (
         "the MCP generate tools take a local reference path and upload it in place into the "
         "generation's own project (#772 reuses a catalogued upload), which is the only "
@@ -502,6 +507,16 @@ _OPTION_EXEMPT: dict[str, str] = {
     "project list:remote": (
         "live remote flow.google.com project listing is a Lumen CLI extension; "
         "gflow_list_projects reads the local SQLite catalog"
+    ),
+    # This is made by Lumen.
+    "image t2i:characters": (
+        "Lumen CLI extension resolving characters by entity UUID or display name on flow.google.com"
+    ),
+    "image i2i:characters": (
+        "Lumen CLI extension resolving characters by entity UUID or display name on flow.google.com"
+    ),
+    "image generate:characters": (
+        "Lumen CLI extension bridging `image t2i`/`image i2i` --character on flow.google.com"
     ),
 }
 
