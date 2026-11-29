@@ -133,11 +133,35 @@ gflow run --config <batch.json> --project ID --resume     # skip rows already on
 # project. Set it once when looping, instead of leaving one project per call.
 
 # Video generation (Veo 3.1)
-gflow video t2v "<prompt>" [--project ID] [--model ...] [--duration 3..15] [--resolution 360p|720p] [--out-dir DIR] [--aspect ...]  # --resolution: Omni models only; without --project a project is created first, on either host (#864); durations: 4/6/8 Veo, 4/6/8/10 omni-flash, 3-15 omni-1.2-flash
+# This is our modification. (This is made by Lumen.)
+gflow video t2v "<prompt>" [--project ID] [--model ...] [--duration 3..15] [--resolution 360p|720p] \
+                           [--character ID_OR_NAME]... [--camera-motion PRESET] [--camera-position PRESET] \
+                           [--seed N] [--max-credits N] [--dry-run] [--out-dir DIR] [--aspect ...]
+                           # --resolution: Omni models only; --character / @Name resolves via wDg3C/Zzl0ze (routes via MZZa6b); --seed is refused pre-submit on flow.google.com (none of Flow's 6 video submit RPCs carry a seed slot); --dry-run resolves live remote IDs + HTrJv quote at 0 credits
 # Flow retires omni-flash, veo-fast and veo-quality on 2026-12-07 (`retires_on` in `gflow models --json`): use veo-lite or omni-1.2
-gflow video i2v --initial-frame <image|media-UUID> "<prompt>" [--end-frame <image>] [--out-dir DIR] [...same as t2v]  # UUID = in-project asset, no re-upload (#287; pair with --project); --end-frame caps omni-1.2-flash at 10s
+gflow video i2v --initial-frame <image|media-UUID> "<prompt>" [--end-frame <image|media-UUID>] \
+                [--character ID_OR_NAME]... [--camera-motion PRESET] [--camera-position PRESET] \
+                [--seed N] [--max-credits N] [--dry-run] [--out-dir DIR] [...same as t2v]
+                # on flow.google.com supports catalogued & uncatalogued remote media/workflow UUIDs (resolved via as29s/Zzl0ze) for start/end frames via eb1hJf / nprQif, plus --character via MZZa6b
+gflow video r2v "<prompt>" [--ref <image|media-UUID>]... [--character ID_OR_NAME]... \
+                [--camera-motion PRESET] [--camera-position PRESET] [--seed N] [--max-credits N] \
+                [--dry-run] [--project ID] [--model ...] [--aspect ...] [--out-dir DIR]
+                # on flow.google.com accepts mixed local files, remote catalogued/uncatalogued media/workflow UUIDs, and --character / @Name via direct MZZa6b
 gflow video generate "<prompt>" [--initial-frame F | --ref IMG | --reference-entity ID] [...]  # bridge: none -> t2v, frame -> i2v, --ref or --reference-entity -> r2v; frame AND --ref = exit 2 (#1193); a video clip in --ref = exit 2, use video edit (#1540)
-gflow video edit <file|media-UUID> "<prompt>" [--ref IMG ...] [--model omni-1.2|omni-flash] [--aspect 9:16|16:9] [--resolution 360p|720p] [--max-credits N] [--project ID] [--json]  # flow.google.com V2V edit (jIps6), 0-5 --ref (local file only) images, single clip; MCP: gflow_edit_video
+gflow video edit <file|media-or-wf-UUID> "<prompt>" [--ref <IMG|UUID> ...] [--character ID_OR_NAME]... \
+                 [--model omni-1.2|omni-flash] [--aspect 9:16|16:9] [--resolution 360p|720p] \
+                 [--max-credits N] [--dry-run] [--project ID] [--json]
+                 # flow.google.com direct jIps6 V2V edit supporting existing remote clip UUIDs (catalogued or uncatalogued) + 0-5 local/UUID --ref images + --character + 360p/720p + pre-submit HTrJv --max-credits cap & 0-credit --dry-run; MCP: gflow_edit_video
+gflow video extend <file|media-or-wf-UUID> [PROMPT ...] [--prompts-file FILE] [--segments N] \
+                   [--ref <IMG|UUID> ...] [--character ID_OR_NAME]... [--duration 3..10] \
+                   [--resolution 360p|720p] [--aspect 9:16|16:9] [--max-credits N] [--dry-run] \
+                   [--out-dir DIR] [--out-file FILE] [--stitch] [--project ID] [--yes] [--json]
+                   # on flow.google.com supports multi-segment extend chains (1..30 segments via direct fZytfe chaining each segment's output media_id into the next), cumulative pre-submit HTrJv --max-credits guard before segment 1, partial-chain preservation (exit 21), optional local credit-free --stitch, and live 0-credit --dry-run
+gflow video camera <file|media-or-wf-UUID> [--project ID] [--motion PRESET] [--position PRESET] \
+                   [--prompt TEXT] [--ref <IMG|UUID> ...] [--character ID_OR_NAME]... \
+                   [--model omni-1.2|omni-flash] [--aspect 9:16|16:9] [--resolution 360p|720p] \
+                   [--max-credits N] [--dry-run] [--out DIR] [--out-file FILE] [--json]
+gflow video camera --list-presets [--json]  # lists all 8 bundle-verified Flow camera motions (_.Qjb: dolly-in, dolly-out, orbit-right, orbit-left, orbit-up, orbit-down, dolly-in-zoom-out, dolly-out-zoom-in) & 7 positions (_.Pjb: center, left, right, high, low, closer, further) at 0 credits; legacy veo_2_camera_control / veo_3_0_reshoot_* keys are retired from active HTrJv models so clip camera moves execute via jIps6
 gflow video upscale <mediaId> [--scale {4k|1080p|720p|270p}] [--project ID] [--out DIR] [--json]  # 4k = Ultra 2160p (spends credits), 1080p = Full HD, 720p = original, 270p = GIF; an explicit scale Flow does not list exits 22; no --scale = 1080p, else 720p, else the 270p GIF (never 4k)
 gflow video assemble <clip|catalog-id>... --out-file <path.mp4> [--music FILE] [--voiceover FILE] [--clip-volume 0..1] [--music-volume 0..1] [--voiceover-volume 0..1] [--duck|--no-duck]  # local, credit-free, needs gflow-cli[chain]; normalizes to first clip's size and frame rate
 gflow video transcribe <file|media-UUID> [--out-file FILE.srt] [--language CODE] [--json]  # configured Whisper-compatible endpoint; no Flow credits

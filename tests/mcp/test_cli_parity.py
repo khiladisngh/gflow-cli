@@ -268,6 +268,11 @@ _MCP_EXEMPT: dict[str, str] = {
         "a second door to the same maseQ write (#1200)"
     ),
     "video chain": "chain pipeline — not yet ported",
+    # This is made by Lumen.
+    "video camera": (
+        "verified Flow camera motion/position controls (_.Qjb/_.Pjb via jIps6) — "
+        "Lumen CLI extension (not yet ported to MCP)"
+    ),
     "movie template": (
         "writes a starter movie.toml locally; an MCP caller reads the manifest format at "
         "gflow://docs/movie and passes the manifest to gflow_movie_run"
@@ -517,6 +522,82 @@ _OPTION_EXEMPT: dict[str, str] = {
     ),
     "image generate:characters": (
         "Lumen CLI extension bridging `image t2i`/`image i2i` --character on flow.google.com"
+    ),
+    # This is made by Lumen.
+    "video t2v:characters": (
+        "Lumen CLI extension resolving characters by entity UUID or name on flow.google.com"
+    ),
+    "video t2v:seed": (
+        "Lumen CLI extension enforcing honest pre-submit seed policy on flow.google.com"
+    ),
+    "video t2v:camera_motion": (
+        "Lumen CLI extension applying verified Flow camera motion presets (_.Qjb)"
+    ),
+    "video t2v:camera_position": (
+        "Lumen CLI extension applying verified Flow camera position presets (_.Pjb)"
+    ),
+    "video t2v:dry_run": (
+        "CLI live 0-credit wire/quote preview flag; MCP tools execute or return validation errors"
+    ),
+    "video i2v:characters": (
+        "Lumen CLI extension resolving characters by entity UUID or name on flow.google.com"
+    ),
+    "video i2v:seed": (
+        "Lumen CLI extension enforcing honest pre-submit seed policy on flow.google.com"
+    ),
+    "video i2v:camera_motion": (
+        "Lumen CLI extension applying verified Flow camera motion presets (_.Qjb)"
+    ),
+    "video i2v:camera_position": (
+        "Lumen CLI extension applying verified Flow camera position presets (_.Pjb)"
+    ),
+    "video i2v:dry_run": (
+        "CLI live 0-credit wire/quote preview flag; MCP tools execute or return validation errors"
+    ),
+    "video r2v:characters": (
+        "Lumen CLI extension resolving characters by entity UUID or name on flow.google.com"
+    ),
+    "video r2v:seed": (
+        "Lumen CLI extension enforcing honest pre-submit seed policy on flow.google.com"
+    ),
+    "video r2v:camera_motion": (
+        "Lumen CLI extension applying verified Flow camera motion presets (_.Qjb)"
+    ),
+    "video r2v:camera_position": (
+        "Lumen CLI extension applying verified Flow camera position presets (_.Pjb)"
+    ),
+    "video r2v:dry_run": (
+        "CLI live 0-credit wire/quote preview flag; MCP tools execute or return validation errors"
+    ),
+    "video generate:characters": (
+        "Lumen CLI extension bridging video t2v/i2v/r2v --character on flow.google.com"
+    ),
+    "video generate:seed": (
+        "Lumen CLI extension bridging honest pre-submit seed policy on flow.google.com"
+    ),
+    "video generate:camera_motion": (
+        "Lumen CLI extension bridging verified Flow camera motion presets (_.Qjb)"
+    ),
+    "video generate:camera_position": (
+        "Lumen CLI extension bridging verified Flow camera position presets (_.Pjb)"
+    ),
+    "video generate:dry_run": (
+        "CLI live 0-credit wire/quote preview flag; MCP tools execute or return validation errors"
+    ),
+    "video edit:characters": (
+        "Lumen CLI extension resolving characters in direct jIps6 video edits on flow.google.com"
+    ),
+    "video edit:dry_run": (
+        "CLI live 0-credit wire/quote preview flag; MCP tools execute or return validation errors"
+    ),
+    "video extend:characters": (
+        "Lumen CLI extension resolving characters across multi-segment fZytfe extends"
+    ),
+    "video extend:resolution": (
+        "Lumen CLI extension selecting 360p/720p on direct fZytfe extends on flow.google.com"
+    ),
+    "video extend:stitch": (
+        "CLI local credit-free concatenation of multi-segment extend outputs into --out-file"
     ),
 }
 
