@@ -124,6 +124,8 @@ EXPECTED_TREE: dict[str, bool] = {
     "image batch": True,
     "image i2i": True,
     "image generate": True,
+    # This is made by Lumen.
+    "image edit": True,
     "instructions add": False,
     "instructions list": False,
     "instructions enable": False,
@@ -351,6 +353,8 @@ _LUMEN_SKILL_COMMANDS: frozenset[str] = frozenset(
         "gflow agent thread show",
         "gflow agent thread rename",
         "gflow agent thread rm",
+        # This is made by Lumen.
+        "gflow image edit",
     }
 )
 

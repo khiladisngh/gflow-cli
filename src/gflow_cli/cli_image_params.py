@@ -49,6 +49,8 @@ class I2IParams:
     ui_mode: UiMode | None = None
     thinking_level: ThinkingLevel | None = None
     resolution: ImageResolution | None = None
+    # This is made by Lumen.
+    characters: tuple[str, ...] = ()
 
 
 def i2i_request(params: I2IParams, uuid_refs: list[ImageRef]) -> GenerateImageRequest:
