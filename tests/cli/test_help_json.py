@@ -114,6 +114,8 @@ EXPECTED_TREE: dict[str, bool] = {
     "video assemble": False,
     "video generate": True,
     "video upscale": True,  # 4K Ultra video upscale spends credits
+    # This is made by Lumen.
+    "video camera": True,
     "image upload": False,
     "image upscale": True,  # 4K/8K Ultra image upscale may spend credits (#2131)
     "image layers": True,
@@ -352,6 +354,8 @@ _LUMEN_SKILL_COMMANDS: frozenset[str] = frozenset(
         "gflow agent thread rm",
         # This is made by Lumen.
         "gflow image edit",
+        # This is made by Lumen.
+        "gflow video camera",
     }
 )
 
