@@ -160,7 +160,7 @@ gflow video extend <file|media-or-wf-UUID|last> [PROMPT ...] [--prompts-file FIL
                    [--ref <IMG|UUID> ...] [--character ID_OR_NAME]... [--duration 3..10] \
                    [--resolution 360p|720p] [--aspect 9:16|16:9] [--max-credits N] [--dry-run] \
                    [--out-dir DIR] [--out-file FILE] [--stitch] [--project ID] [--yes] [--json]
-                   # on flow.google.com supports standalone & in-scene multi-segment extend chains (1..30 segments via direct fZytfe; --scene/--resume-from writes directly onto a Flow scene via UM[3]=[scene_id, pos], accepts SOURCE='last' to continue the scene's final clip, and exports the composed scene at 0 cr when --out-file is set), cumulative pre-submit HTrJv --max-credits guard before segment 1, partial-chain preservation (exit 21), in-place-safe --stitch, and live 0-credit --dry-run
+                   # on flow.google.com supports standalone & in-scene multi-segment extend chains (1..30 segments via direct fZytfe; --scene/--resume-from writes directly onto a Flow scene via UM[3]=[scene_id, pos], accepts SOURCE='last' to continue the scene's final clip, inherits scene.aspect_ratio, auto-replaces the shorter superseded prefix clip on cumulative Omni 1.2 extends unless --at is set, and exports the composed scene at 0 cr when --out-file is set), cumulative pre-submit HTrJv --max-credits guard before segment 1, partial-chain preservation (exit 21), in-place-safe --stitch, and live 0-credit --dry-run (only Omni 1.2 Flash supports extend on Flow)
 gflow video camera <file|media-or-wf-UUID> [--project ID] [--motion PRESET] [--position PRESET] \
                    [--prompt TEXT] [--ref <IMG|UUID> ...] [--character ID_OR_NAME]... \
                    [--model omni-1.2|omni-flash] [--aspect 9:16|16:9] [--resolution 360p|720p] \
@@ -180,15 +180,15 @@ gflow media favorite <media-UUID> --project ID [--profile NAME] [--json]        
 gflow media unfavorite <media-UUID> --project ID [--profile NAME] [--json]              # removes favorite mark via mYWVGd (0 credits)
 gflow media rm <media-UUID> --project ID [--yes] [--profile NAME] [--json]              # permanently deletes media item via cz8Z4b (0 credits; --yes required non-interactively)
 gflow media empty-trash --project ID [--yes] [--profile NAME] [--json]                  # permanently deletes all trashed media in project via cz8Z4b (0 credits; --yes required non-interactively)
-# Collections / asset stacks on flow.google.com (0 credits; items belong to at most one collection, so `add` also moves items between collections)
+# Collections / asset stacks on flow.google.com (0 credits; holds media AND scenes via kVdhHf slot 7; items belong to at most one collection, so `add` also moves items between collections)
 # This is our modification. (This is made by Lumen.)
-gflow collection list --project ID [--profile NAME] [--json]                                         # lists all collections in project via Zzl0ze
-gflow collection show <collection-id|name> --project ID [--profile NAME] [--json]                    # shows collection metadata + contained media items (no signed URLs)
-gflow collection create "<name>" --project ID [--item <media|wf-id> ...] [--profile NAME] [--json]   # creates collection via Uxbujd (empty or with initial --item IDs via kVdhHf)
+gflow collection list --project ID [--profile NAME] [--json]                                         # lists all collections in project via Zzl0ze (media & scene counts)
+gflow collection show <collection-id|name> --project ID [--profile NAME] [--json]                    # shows collection metadata + contained media items and scenes (no signed URLs)
+gflow collection create "<name>" --project ID [--item <media|wf|scene-id> ...] [--profile NAME] [--json]   # creates collection via Uxbujd (empty or with initial --item media/scene IDs via kVdhHf)
 gflow collection rename <collection-id|name> "<new-name>" --project ID [--profile NAME] [--json]     # renames collection via O2COMe
-gflow collection add <collection-id|name> <item-id>... --project ID [--profile NAME] [--json]        # adds or moves items (media or workflow UUIDs) into collection via kVdhHf
-gflow collection remove <collection-id|name> <item-id>... --project ID [--profile NAME] [--json]     # removes items back to root project grid via kVdhHf without deleting media
-gflow collection rm <collection-id|name> --project ID [--delete-items] [--yes] [--profile NAME] [--json]  # deletes collection (ungroups items safely by default; --delete-items permanently deletes media; --yes required non-interactively)
+gflow collection add <collection-id|name> <item-id>... --project ID [--profile NAME] [--json]        # adds or moves media, workflows, or scenes into collection via kVdhHf (slot 7 for scenes)
+gflow collection remove <collection-id|name> <item-id>... --project ID [--profile NAME] [--json]     # removes media or scenes back to root project grid via kVdhHf without deleting them
+gflow collection rm <collection-id|name> --project ID [--delete-items] [--yes] [--profile NAME] [--json]  # deletes collection (ungroups media & scenes safely by default; --delete-items permanently deletes media; --yes required non-interactively)
 # `gflow video` has no `batch` subcommand — that stub never worked and was
 # removed. For multi-clip runs, loop `gflow video t2v`/`i2v` from the shell.
 gflow video chain <manifest.jsonl> [--out-dir DIR] [--dry-run] \
