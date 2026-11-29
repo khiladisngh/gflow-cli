@@ -6,7 +6,6 @@
 from __future__ import annotations
 
 import asyncio
-import functools
 import warnings
 from dataclasses import dataclass
 from pathlib import Path
@@ -16,7 +15,8 @@ import click
 import structlog
 from rich.console import Console
 
-from gflow_cli import json_output
+# This is made by Lumen.
+from gflow_cli import cli_video_lumen, json_output
 from gflow_cli._cli_helpers import (
     OutputFormat,
     _make_provider_dir,
@@ -62,7 +62,6 @@ from gflow_cli.api.video import (
     reference_cap_for,
     validate_duration_for_model,
 )
-from gflow_cli.cli_models import VIDEO_MODEL_CHOICE, ModelChoice
 from gflow_cli.cli_video_captions import captions, transcribe
 from gflow_cli.cli_video_edit import edit
 from gflow_cli.cli_video_extend import (
@@ -102,7 +101,6 @@ from gflow_cli.paths import (
     chain_clip_relocator,
     extend_output_path,
 )
-from gflow_cli.services.model_catalog import check_request_models
 from gflow_cli.services.provider_media import refuse_provider_media
 from gflow_cli.services.video_assembly import (
     assemble_videos,
@@ -378,16 +376,15 @@ async def _generate_and_report(
             name_resolver = wire_refresh_resolver(
                 client, profile_name=profile_name, project_id=project_id
             )
-            resolver_kw: dict[str, Any] = (
-                {} if name_resolver is None else {"name_resolver": name_resolver}
-            )
-            result = await client.generate_video(
-                req=request,
+            # This is made by Lumen.
+            result = await cli_video_lumen.execute_or_lumen_video_generate(
+                client,
+                profile_dir=profile_dir,
                 project_id=project_id,
+                request=request,
                 out_dir=out_dir,
-                download=True,
                 on_started=on_started,
-                **resolver_kw,
+                resolver_kw={} if name_resolver is None else {"name_resolver": name_resolver},
             )
 
         result = _relocate_and_record_completed_video(
@@ -475,7 +472,6 @@ async def _run_t2v(
         max_credits=resolve_max_credits(max_credits, get_settings().max_credits),
     )
 
-    check_request_models(profile_dir, [request.model])
     await _generate_and_report(
         request,
         profile_name=profile_name,
@@ -672,7 +668,6 @@ async def _run_r2v(
         max_credits=resolve_max_credits(max_credits, get_settings().max_credits),
     )
 
-    check_request_models(profile_dir, [request.model])
     await _generate_and_report(
         request,
         profile_name=profile_name,
@@ -708,9 +703,10 @@ def _resolve_chain_model(model: str | None) -> VideoModel:
     if resolved in (VideoModel.OMNI_FLASH, VideoModel.OMNI_1_2_FLASH):
         msg = (
             f"{resolved.value!r} is not accepted for chains. Chains render N "
-            f"seeded i2v links back-to-back; Omni start-frame i2v is verified "
-            f"for single generations only (refs #125), so chains stay on the "
-            f"Veo 3.1 models (e.g. --model veo-lite). Single "
+            f"seeded i2v links back-to-back; omni-flash start-frame i2v was "
+            f"wire-verified for a single generation on 2026-08-03 (refs #125) "
+            f"but has not been proven at chain scale, so chains stay on the "
+            f"long-verified Veo 3.1 models (e.g. --model veo-lite). Single "
             f"clips: `gflow video i2v --model omni-1.2` is available."
         )
         raise ModelModeIncompatibilityError(detail=msg)
@@ -1040,7 +1036,7 @@ async def _run_chain(
         return
 
     remaining_links = links[skipped:]
-    check_request_models(profile_dir, [s.model or resolved_model for s in remaining_links])
+    pending_operations = len(remaining_links)
 
     if dry_run:
         _print_chain_plan(
@@ -1068,9 +1064,9 @@ async def _run_chain(
             max_credits=effective_max_credits,
         )
 
-    noun = "operation" if len(remaining_links) == 1 else "operations"
+    noun = "operation" if pending_operations == 1 else "operations"
     is_json = as_json or output_format == OutputFormat.JSON.value
-    prompt = f"Submit {len(remaining_links)} pending video {noun}?"
+    prompt = f"Submit {pending_operations} pending video {noun}?"
     confirm_or_require_yes(prompt, action="submit a video chain", yes=yes, is_json=is_json)
 
     # Apply --tool per link AFTER the dry-run/confirm gate so a rejected or
@@ -1258,8 +1254,21 @@ def assemble(
 @click.option(
     "--model",
     default=None,
-    type=VIDEO_MODEL_CHOICE,
-    help=("Video model. Omit to use Flow's current default. omni-1.2-flash supports 3–15 seconds."),
+    type=click.Choice(
+        [
+            "omni-flash",
+            "omni-1.2-flash",
+            "omni-1.2",
+            "veo-lite",
+            "veo-fast",
+            "veo-quality",
+            "veo-lite-lp",
+        ]
+    ),
+    help=(
+        "Video model. Omit to use Flow's current default. "
+        "omni-1.2-flash supports 3–15 seconds; omni-flash supports 4/6/8/10."
+    ),
 )
 @click.option(
     "--duration",
@@ -1267,7 +1276,7 @@ def assemble(
     type=click.Choice([str(n) for n in range(3, 16)]),
     help=(
         "Clip length: 3–15 by one second for omni-1.2-flash; "
-        "4/6/8 for Veo 3.1. "
+        "4/6/8/10 for omni-flash; 4/6/8 for Veo 3.1. "
         "Omit for Flow's default length. Refused pre-submit (no credits) when your "
         "account's cohort renders no duration control for the model."
     ),
@@ -1286,6 +1295,8 @@ def assemble(
 @_reference_entity_option
 @_reference_entity_name_option
 @_shared_gen_tail_options
+# This is made by Lumen.
+@cli_video_lumen.lumen_t2v
 def t2v(
     prompt: str,
     aspect: str,
@@ -1449,9 +1460,20 @@ def _classify_frame(value: str | None, param_hint: str) -> tuple[str | None, str
 @click.option(
     "--model",
     default=None,
-    type=VIDEO_MODEL_CHOICE,
+    type=click.Choice(
+        [
+            "omni-flash",
+            "omni-1.2-flash",
+            "omni-1.2",
+            "veo-lite",
+            "veo-fast",
+            "veo-quality",
+            "veo-lite-lp",
+        ]
+    ),
     help=(
-        "Video model. Defaults to veo-lite (cheapest). "
+        "Video model. Defaults to veo-lite (cheapest). omni-flash supports both "
+        "--initial-frame and --end-frame, and unlocks --duration 10; "
         "omni-1.2-flash takes any --duration from 3 to 15 (at most 10 with --end-frame)."
     ),
 )
@@ -1461,7 +1483,7 @@ def _classify_frame(value: str | None, param_hint: str) -> tuple[str | None, str
     type=click.Choice([str(n) for n in range(3, 16)]),
     help=(
         "Clip length: 3–15 by one second for omni-1.2-flash (at most 10 with "
-        "--end-frame); 4/6/8 for Veo 3.1. "
+        "--end-frame); 4/6/8/10 for omni-flash; 4/6/8 for Veo 3.1. "
         "Omit for Flow's default length. Refused pre-submit (no credits) when your "
         "account's cohort renders no duration control for the model."
     ),
@@ -1476,6 +1498,8 @@ def _classify_frame(value: str | None, param_hint: str) -> tuple[str | None, str
 )
 @_ui_mode_option
 @_shared_gen_tail_options
+# This is made by Lumen.
+@cli_video_lumen.lumen_i2v
 def i2v(  # NOSONAR
     image: str | None,
     prompt: str | None,
@@ -1528,10 +1552,12 @@ def i2v(  # NOSONAR
     is_json = as_json or output_format == OutputFormat.JSON.value
 
     frame_ids = tuple(filter(None, (start_ref_id, end_ref_id)))
-    run = functools.partial(
-        run_with_handlers, cli_command="video i2v", as_json=is_json, output_format=output_format
+    run_with_handlers(
+        lambda: asyncio.to_thread(refuse_provider_media, frame_ids, route="video.i2v"),
+        cli_command="video i2v",
+        as_json=is_json,
+        output_format=output_format,
     )
-    run(lambda: asyncio.to_thread(refuse_provider_media, frame_ids, route="video.i2v"))
 
     profile_name = _resolve_profile(profile)
     project_id = default_project(project_id, project_name, profile_name)
@@ -1542,8 +1568,6 @@ def i2v(  # NOSONAR
     end_local = local_files.get(end_ref_id or "")
     provider_dir = _make_provider_dir(profile_name)
     quiet_output = is_json or output_format == OutputFormat.ID.value
-    models = [VideoModel.from_cli(model) or I2V_DEFAULT_MODEL]
-    run(lambda: asyncio.to_thread(check_request_models, provider_dir, models))
     prompt_to_send, original_prompt, applied_tool = apply_tool_option(
         resolved_prompt, tool_specs, category="video", quiet=quiet_output
     )
@@ -1575,7 +1599,7 @@ def i2v(  # NOSONAR
         ui_mode=UiMode(ui_mode) if ui_mode else None,
         max_credits=max_credits,
     )
-    run(
+    run_with_handlers(
         lambda: _run_i2v(
             profile_name=profile_name,
             profile_dir=provider_dir,
@@ -1586,7 +1610,10 @@ def i2v(  # NOSONAR
             as_json=as_json,
             output_format=output_format,
             project_id=project_id,
-        )
+        ),
+        cli_command="video i2v",
+        as_json=is_json,
+        output_format=output_format,
     )
 
 
@@ -1596,8 +1623,9 @@ def i2v(  # NOSONAR
     short_help="Generate a video from reference images + prompt (ingredients).",
     help=(
         "Reference-to-video: condition a generation on reference images "
-        "(Flow's 'ingredients' / Elementos). Per-model cap: omni-1.2-flash accepts "
-        "up to 7, veo-lite/veo-lite-lp accept up to 3.\n\n"
+        "(Flow's 'ingredients' / Elementos). Per-model cap: omni-flash accepts "
+        "up to 7, veo-lite/veo-fast/veo-lite-lp accept up to 3, veo-quality "
+        "does not support R2V at all.\n\n"
         "\b\n"
         "Examples:\n"
         '  gflow video r2v "knight walks forward" --ref armor.png --model omni-1.2\n'
@@ -1614,11 +1642,10 @@ def i2v(  # NOSONAR
     "--ref",
     "refs",
     multiple=True,
-    type=click.Path(exists=True, dir_okay=False, path_type=str),
-    help=(
-        "Reference image (repeat per ref). Per-model cap on images + characters: "
-        "omni-1.2-flash=7, veo-lite/veo-lite-lp=3."
-    ),
+    # This is made by Lumen.
+    required=False,
+    type=str,
+    help="Reference image (local path or UUID; repeat). Caps: omni-1.2=10, omni-flash=7, veo=3.",
 )
 @click.option(
     "--aspect",
@@ -1630,7 +1657,17 @@ def i2v(  # NOSONAR
 @click.option(
     "--model",
     default=None,
-    type=VIDEO_MODEL_CHOICE,
+    type=click.Choice(
+        [
+            "omni-flash",
+            "omni-1.2-flash",
+            "omni-1.2",
+            "veo-lite",
+            "veo-fast",
+            "veo-quality",
+            "veo-lite-lp",
+        ]
+    ),
     help="Veo model. Omit to use Flow's current default.",
 )
 @click.option(
@@ -1639,7 +1676,7 @@ def i2v(  # NOSONAR
     type=click.Choice([str(n) for n in range(3, 16)]),
     help=(
         "Clip length: 3–15 by one second for omni-1.2-flash; "
-        "4/6/8 for Veo 3.1. "
+        "4/6/8/10 for omni-flash; 4/6/8 for Veo 3.1. "
         "Omit for Flow's default length. Refused pre-submit (no credits) when your "
         "account's cohort renders no duration control for the model."
     ),
@@ -1669,6 +1706,8 @@ def i2v(  # NOSONAR
 @_max_credits_option
 @no_max_credits_option
 @output_format_option(has_out_file=True)
+# This is made by Lumen.
+@cli_video_lumen.lumen_r2v
 def r2v(
     prompt: str,
     refs: tuple[str, ...],
@@ -1756,7 +1795,7 @@ def r2v(
         "varies by model, duration, account tier, and Flow policy; check Google "
         "Flow before submitting. Use --dry-run first to print the plan without "
         "submitting anything.\n\n"
-        "Only Veo 3.1 models are accepted (Omni is single-clip only for "
+        "Only Veo 3.1 models are accepted (omni-flash is single-clip only for "
         "now — not proven at chain scale, refs #125). The MANIFEST is a JSONL "
         'file: one JSON object per line, each with a required "prompt" and '
         'optional "model"/"aspect"/"duration" overrides. Veo links accept '
@@ -1779,11 +1818,11 @@ def r2v(
     "--model",
     default="veo-lite",
     show_default=True,
-    # Omni is intentionally absent: single-clip start-frame i2v was
+    # omni-flash is intentionally absent: single-clip start-frame i2v was
     # wire-verified 2026-08-03 (refs #125), but chains render N seeded links
     # back-to-back and stay on the long-verified Veo 3.1 models for now.
-    type=ModelChoice(("veo-lite", "veo-lite-lp"), ("veo-fast", "veo-quality")),
-    help="Veo 3.1 model for every link. Omni models are rejected (single-clip i2v only).",
+    type=click.Choice(["veo-lite", "veo-fast", "veo-quality", "veo-lite-lp"]),
+    help="Veo 3.1 model for every link. omni-flash is rejected (single-clip i2v only).",
 )
 @click.option(
     "--max-links",
@@ -2292,7 +2331,7 @@ async def _extend_session(  # noqa: PLR0913
                 billed.charged = "yes"
                 billed.next_action = "reconcile"
                 billed.retryable = False
-                billed.remediation = (
+                billed.remediation_hint = (
                     f"The {len(result.completed_media_ids)} segment(s) are billed and in "
                     f"scene {target_scene}. Render them again without spending credits: "
                     f"{rerender}"
@@ -2355,7 +2394,8 @@ async def _extend_session(  # noqa: PLR0913
 )
 @browser_visibility_option()
 @click.argument("source")
-@click.argument("prompts", nargs=-1, required=True, callback=refuse_image_prompts)
+# This is made by Lumen.
+@click.argument("prompts", nargs=-1, required=False, callback=refuse_image_prompts)
 @click.option(
     "--aspect",
     default=None,
@@ -2382,8 +2422,9 @@ async def _extend_session(  # noqa: PLR0913
     "--ref",
     "refs",
     multiple=True,
-    type=click.Path(exists=True, dir_okay=False, path_type=Path),
-    help="Local reference image to guide the extension (repeatable, up to 3 on flow.google.com).",
+    # This is made by Lumen.
+    type=str,
+    help="Reference image (local path or Flow UUID; repeatable, up to 3 on flow.google.com).",
 )
 @click.option(
     "--segments",
@@ -2431,6 +2472,8 @@ async def _extend_session(  # noqa: PLR0913
 @_max_credits_option
 @no_max_credits_option
 @output_format_option(has_out_file=True)
+# This is made by Lumen.
+@cli_video_lumen.lumen_extend
 def extend(  # noqa: PLR0913
     source: str,
     prompts: tuple[str, ...],
@@ -2536,3 +2579,5 @@ video.add_command(upscale)
 video.add_command(edit)
 video.add_command(transcribe)
 video.add_command(captions)
+# This is made by Lumen.
+cli_video_lumen.register_lumen_video_commands(video)

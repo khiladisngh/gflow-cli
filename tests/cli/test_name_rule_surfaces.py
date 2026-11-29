@@ -96,6 +96,11 @@ def _surfaces(tmp: Path, img: Path) -> dict[str, tuple[list[str], str]]:
             ["video", "edit", _MEDIA_ID, "make it rain", "--project-name", BAD, *p],
             "project_name",
         ),
+        # This is made by Lumen.
+        "video camera": (
+            ["video", "camera", _MEDIA_ID, "--motion", "dolly-in", "--project-name", BAD, *p],
+            "project_name",
+        ),
         "character create": (
             ["character", "create", "--project", _PROJECT_ID, "--name", BAD]
             + ["--image", str(img), *p],
@@ -117,6 +122,8 @@ _SURFACES = [
     "video r2v",
     "video extend",
     "video edit",
+    # This is made by Lumen.
+    "video camera",
     "character create",
     "movie run",
 ]
