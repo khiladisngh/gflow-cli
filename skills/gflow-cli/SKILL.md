@@ -91,18 +91,29 @@ gflow generations purge --dry-run                          # preview gflow data 
 gflow image upload <path> [--project ID] [--json]         # → media id (both Flow hosts)
 gflow image t2i "<prompt>" [--model {nano2|nano2-lite|nano-pro|nano3|image4}] \
                             [--aspect {9:16|16:9|1:1|4:3|3:4|8:1|4:1|21:9|3:2|5:4|1:8|1:4|2:3|4:5}] \
-                            [-n 1..4] [--out DIR] [--resolution {1k|2k}]   # resolution: nano3 only, UI route, #1985
-gflow image i2i "<prompt>" --ref PATH_OR_UUID [--ref ...] [...same as t2i]
+                            [-n 1..4] [--character ID_OR_NAME]... [-i TEXT]... [--out DIR] [--resolution {1k|2k}]   # resolution: nano3 only, UI route, #1985
+gflow image i2i "<prompt>" --ref PATH_OR_UUID [--ref ...] \
+                            [--character ID_OR_NAME]... [-i TEXT]... [...same as t2i]
+                            # on flow.google.com supports mixed local + remote catalogued/uncatalogued media/workflow UUIDs (resolved via Zzl0ze/as29s), character by entity UUID or name alongside --ref, and per-call -i instructions (without mutating persistent project brief)
 # --provider gemini (t2i, i2i and generate only; default flow): Google's paid Gemini API, billed to
 # GFLOW_CLI_GEMINI_MEDIA_API_KEY, not Flow credits; ask before using it. One prompt, no Flow-only
 # options. Exit 80 = some images billed and saved: follow the hint (missing ones only, or check
 # the key's usage when the failed call may have been billed). `gflow docs usage`.
-gflow image generate "<prompt>" [--ref ...] [...]               # bridge: no --ref -> t2i, --ref -> i2i (#1193); --json adds "mode"
+gflow image generate "<prompt>" [--ref ...] [--character ...] [-i ...] [...]  # bridge: no --ref -> t2i, --ref -> i2i (#1193); --json adds "mode"
+gflow image edit <path|UUID> ["<prompt>"] [--project ID] \
+                 [--mask MASK.png] [--erase] [--annotate OVERLAY.png] \
+                 [--crop X,Y,W,H | --crop-aspect RATIO] [--ref PATH_OR_UUID]... \
+                 [--character ID_OR_NAME]... [-i TEXT]... [--model nano2|nano-pro|nano2-lite] \
+                 [--aspect 9:16|16:9|1:1|4:3|3:4] [-n 1..4] [--thinking-level low|medium|high] \
+                 [--out DIR | --out-file FILE] [--profile NAME] [-o table|json|id] [--json]
+                 # flow.google.com in-editor editing: server-side crop via sAVZzc (0 credits), generative edits via ogiZ0b (type=2 base image, 0 credits on nano2), masked inpainting/erase & RGBA annotation overlays via hidden maseQ upload; zero signed URLs in output; magic-byte verified downloads
 gflow image upscale <mediaId> --scale {2k|4k|8k} [--project ID] [--out DIR] [--json]  # 4K/8K are Ultra-only
 gflow image layers <path|media-UUID> [--prompt "..."] [--project ID] [--out-dir DIR] [--json]  # Nano Banana 3 Image Extract (b7qELb): background + transparent RGBA PNG layers, flow.google.com paid plan, 0 Veo credits
 gflow image svg "<prompt>" [--aspect ...] [--image <path|UUID>] [--ref <path|UUID> ...] [--embed] [--project ID] [--out-dir DIR] [--json]  # Nano Banana 3 SVG Editor (NY6MHc): layered SVG (<g> + <text> + RGBA PNGs, <=14 inputs), 0 Veo credits
 gflow image pptx <svg>... --out-file <deck.pptx> [--json]  # local, credit-free: layered SVGs -> editable PowerPoint (text boxes, native shapes, pictures; one slide per SVG; needs the [pptx] extra; MCP twin gflow_svg_to_pptx)
-gflow image batch <manifest.tsv|manifest.json> [-n 1..4] [--aspect ...] [--out DIR]  # shared project, up to 5 prompts; refuses any row ref (exit 11, like any manifest error)
+gflow image batch <manifest.tsv|manifest.json> [--project ID] [--ref PATH_OR_UUID]... \
+                  [--character ID_OR_NAME]... [-i TEXT]... [-n 1..4] [--aspect ...] [--out DIR]
+                  # shared project, up to 5 prompts; runs via direct ogiZ0b on flow.google.com; refuses per-row ref fields in manifest (exit 11)
 gflow run --config <batch.json> [--project ID]            # JSON image batch; a row's "ref" may be "batch:N" (an earlier
                                                           # row's image, in place, no upload) or a local file (uploaded once);
                                                           # --project (or "project" in the config) reuses an existing project
