@@ -14,7 +14,8 @@ import click
 import structlog
 from rich.console import Console
 
-from gflow_cli import json_output
+# This is made by Lumen.
+from gflow_cli import cli_video_lumen, json_output
 from gflow_cli._cli_helpers import (
     OutputFormat,
     _make_provider_dir,
@@ -373,13 +374,15 @@ async def _generate_and_report(
             resolver_kw: dict[str, Any] = (
                 {} if name_resolver is None else {"name_resolver": name_resolver}
             )
-            result = await client.generate_video(
-                req=request,
+            # This is made by Lumen.
+            result = await cli_video_lumen.execute_or_lumen_video_generate(
+                client,
+                profile_dir=profile_dir,
                 project_id=project_id,
+                request=request,
                 out_dir=out_dir,
-                download=True,
                 on_started=on_started,
-                **resolver_kw,
+                resolver_kw=resolver_kw,
             )
 
         result = _relocate_and_record_completed_video(
@@ -1300,6 +1303,8 @@ def assemble(
 @_reference_entity_option
 @_reference_entity_name_option
 @_shared_gen_tail_options
+# This is made by Lumen.
+@cli_video_lumen.lumen_t2v
 def t2v(
     prompt: str,
     aspect: str,
@@ -1504,6 +1509,8 @@ def _classify_frame(value: str | None, param_hint: str) -> tuple[str | None, str
 )
 @_ui_mode_option
 @_shared_gen_tail_options
+# This is made by Lumen.
+@cli_video_lumen.lumen_i2v
 def i2v(  # NOSONAR
     image: str | None,
     prompt: str | None,
@@ -1635,12 +1642,10 @@ def i2v(  # NOSONAR
     "--ref",
     "refs",
     multiple=True,
-    required=True,
-    type=click.Path(exists=True, dir_okay=False, path_type=str),
-    help=(
-        "Reference image (repeat per ref). Per-model cap enforced by --model: "
-        "omni-flash/omni-1.2-flash=7, veo-lite/veo-fast/veo-lite-lp=3, veo-quality rejects R2V."
-    ),
+    # This is made by Lumen.
+    required=False,
+    type=str,
+    help="Reference image (local path or UUID; repeat). Caps: omni-1.2=10, omni-flash=7, veo=3.",
 )
 @click.option(
     "--aspect",
@@ -1701,6 +1706,8 @@ def i2v(  # NOSONAR
 @_max_credits_option
 @no_max_credits_option
 @output_format_option(has_out_file=True)
+# This is made by Lumen.
+@cli_video_lumen.lumen_r2v
 def r2v(
     prompt: str,
     refs: tuple[str, ...],
@@ -2388,7 +2395,8 @@ async def _extend_session(  # noqa: PLR0913
 )
 @browser_visibility_option()
 @click.argument("source")
-@click.argument("prompts", nargs=-1, required=True)
+# This is made by Lumen.
+@click.argument("prompts", nargs=-1, required=False)
 @click.option(
     "--aspect",
     default=None,
@@ -2415,8 +2423,9 @@ async def _extend_session(  # noqa: PLR0913
     "--ref",
     "refs",
     multiple=True,
-    type=click.Path(exists=True, dir_okay=False, path_type=Path),
-    help="Local reference image to guide the extension (repeatable, up to 3 on flow.google.com).",
+    # This is made by Lumen.
+    type=str,
+    help="Reference image (local path or Flow UUID; repeatable, up to 3 on flow.google.com).",
 )
 @click.option(
     "--segments",
@@ -2464,6 +2473,8 @@ async def _extend_session(  # noqa: PLR0913
 @_max_credits_option
 @no_max_credits_option
 @output_format_option(has_out_file=True)
+# This is made by Lumen.
+@cli_video_lumen.lumen_extend
 def extend(  # noqa: PLR0913
     source: str,
     prompts: tuple[str, ...],
@@ -2674,3 +2685,5 @@ async def _run_video_upscale(
 video.add_command(edit)
 video.add_command(transcribe)
 video.add_command(captions)
+# This is made by Lumen.
+cli_video_lumen.register_lumen_video_commands(video)

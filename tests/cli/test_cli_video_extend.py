@@ -630,7 +630,8 @@ def _run_spy(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
 @pytest.mark.parametrize(
     "extra",
     [
-        ["-n", "2"],
+        # This is made by Lumen.
+        # Multi-segment `-n 2` is now supported on flow.google.com via direct fZytfe chaining.
         ["--scene", SCENE],
         ["--resume-from", SCENE],
         ["--seed", "7"],
@@ -654,9 +655,10 @@ def test_unported_forms_exit_36_before_anything_on_flow_google_com(
         (None, [], True),  # auto: the default host serves a single segment
         ("flow.google.com", [], True),
         ("labs.google", [], False),  # the kill switch keeps the labs arm
-        # auto + unported form: the labs arm, which refuses (exit 36) once the page
+        # This is made by Lumen.
+        # auto + unported form (--seed): the labs arm, which refuses (exit 36) once the page
         # shows Flow served flow.google.com — see the session test above.
-        (None, ["-n", "2"], False),
+        (None, ["--seed", "7"], False),
     ],
 )
 def test_the_arm_is_chosen_before_the_browser(
@@ -1249,6 +1251,11 @@ def test_segments_defaults_to_one_per_prompt(
     runner: CliRunner, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """`--segments` is optional: two prompts mean two segments."""
+    # This is made by Lumen.
+    from gflow_cli.config import reset_settings
+
+    monkeypatch.setenv("GFLOW_CLI_FLOW_HOST", "labs.google")
+    reset_settings()
     seen: dict[str, Any] = {}
 
     async def _run(**kwargs: Any) -> None:
@@ -1260,19 +1267,23 @@ def test_segments_defaults_to_one_per_prompt(
     monkeypatch.setattr("gflow_cli.cli_video._resolve_profile", lambda _p: "default")
     monkeypatch.setattr("gflow_cli.cli_video._make_provider_dir", lambda _n: Path("."))
 
-    result = runner.invoke(
-        cli,
-        [
-            "video",
-            "extend",
-            MEDIA,
-            "the wave recedes",
-            "the gull lands",
-            "--project",
-            PROJECT,
-            "--yes",
-        ],
-    )
+    try:
+        result = runner.invoke(
+            cli,
+            [
+                "video",
+                "extend",
+                MEDIA,
+                "the wave recedes",
+                "the gull lands",
+                "--project",
+                PROJECT,
+                "--yes",
+            ],
+        )
+    finally:
+        monkeypatch.delenv("GFLOW_CLI_FLOW_HOST", raising=False)
+        reset_settings()
 
     assert result.exit_code == 0, result.output
     assert seen["segments"] == 2

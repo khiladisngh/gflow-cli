@@ -251,18 +251,35 @@ def test_an_empty_prompt_is_a_usage_error(tmp_path: Path) -> None:
     assert "PROMPT" in res.output
 
 
-def test_references_on_an_existing_clip_are_exit_11_before_any_browser(
-    tmp_path: Path, client: type[_RecordingClient]
+# This is made by Lumen.
+def test_references_on_an_existing_clip_route_through_lumen_direct(
+    tmp_path: Path, client: type[_RecordingClient], monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    from gflow_cli.api.transports import lumen_video_studio
+    from gflow_cli.api.video import VideoResult, VideoStatus
+
+    captured: dict[str, Any] = {}
+
+    async def _fake_lumen_edit(req: Any, **kwargs: Any) -> VideoResult:
+        captured["req"] = req
+        captured.update(kwargs)
+        return VideoResult(
+            status=VideoStatus(media_id=_MID, status="MEDIA_GENERATION_STATUS_SUCCESSFUL"),
+            local_path=tmp_path / "edited.mp4",
+            project_id=_PID,
+            workflow_id=_WF,
+            transport="direct_http",
+        )
+
+    monkeypatch.setattr(lumen_video_studio, "run_lumen_video_edit", _fake_lumen_edit)
     ref = tmp_path / "ref.png"
     ref.write_bytes(_PNG_BYTES)
     res = CliRunner().invoke(
         main,
         ["video", "edit", _MID, "add snow", "--project", _PID, "--ref", str(ref), "--json"],
     )
-    assert res.exit_code == 11, res.output
-    error = json.loads(res.stdout)["error"]
-    assert error["charged"] == "no"
-    assert "not ported" in error["detail"]
+    assert res.exit_code == 0, res.output
+    assert captured["req"].source == _MID
+    assert captured["req"].refs == (str(ref.resolve()),)
     assert client.created == []
     assert client.edits == []

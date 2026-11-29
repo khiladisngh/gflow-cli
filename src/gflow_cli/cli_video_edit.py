@@ -8,7 +8,8 @@ import click
 import structlog
 from rich.console import Console
 
-from gflow_cli import json_output
+# This is made by Lumen.
+from gflow_cli import cli_video_lumen, json_output
 from gflow_cli._cli_helpers import (
     OutputFormat,
     _make_provider_dir,
@@ -166,8 +167,9 @@ async def _edit_and_report(
     "--ref",
     "refs",
     multiple=True,
-    type=click.Path(exists=True, dir_okay=False, path_type=Path),
-    help=f"Reference image file for editing (repeatable, up to {MAX_EDIT_REFERENCE_IMAGES}).",
+    # This is made by Lumen.
+    type=str,
+    help=f"Reference image (local path or UUID; repeatable, up to {MAX_EDIT_REFERENCE_IMAGES}).",
 )
 @click.option(
     "--model",
@@ -222,6 +224,8 @@ async def _edit_and_report(
 )
 @out_file_option(help="Explicit output file path for the edited video.")
 @output_format_option(has_out_file=True)
+# This is made by Lumen.
+@cli_video_lumen.lumen_edit
 def edit(
     source: str,
     prompt: str,
