@@ -327,7 +327,12 @@ _MCP_EXEMPT: dict[str, str] = {
     ),
     "scene edit": (
         "remote flow.google.com SceneBuilder timeline editing (rename, aspect, favorite, "
-        "add/insert/split/trim/reorder/remove clips) — Lumen CLI extension (not yet ported to MCP)"
+        "add/insert/split/trim/reorder/remove clips, collection move) — Lumen CLI extension "
+        "(not yet ported to MCP)"
+    ),
+    "scene copy": (
+        "remote flow.google.com SceneBuilder scene duplication via OSd63c — Lumen CLI extension "
+        "(not yet ported to MCP)"
     ),
     "scene rm": (
         "irreversible permanent deletion (or --trash archive) of a Flow scene on flow.google.com — "
@@ -620,6 +625,10 @@ _OPTION_EXEMPT: dict[str, str] = {
     ),
     "video extend:stitch": (
         "CLI local credit-free concatenation of multi-segment extend outputs into --out-file"
+    ),
+    # This is made by Lumen.
+    "video extend:insert_at": (
+        "Lumen CLI extension setting 0-based timeline insertion index for in-scene fZytfe extend"
     ),
 }
 

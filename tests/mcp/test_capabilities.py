@@ -154,6 +154,7 @@ COMMAND_CAPABILITY: dict[str, str | None] = {
     # This is made by Lumen.
     "scene list": None,
     "scene edit": None,
+    "scene copy": None,
     "scene rm": None,
     "scene export": None,
     "serve": None,

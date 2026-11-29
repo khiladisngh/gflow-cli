@@ -631,9 +631,8 @@ def _run_spy(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
     "extra",
     [
         # This is made by Lumen.
-        # Multi-segment `-n 2` is now supported on flow.google.com via direct fZytfe chaining.
-        ["--scene", SCENE],
-        ["--resume-from", SCENE],
+        # Multi-segment `-n 2`, `--scene`, and `--resume-from` are now supported on
+        # flow.google.com via direct fZytfe chaining and in-scene extend.
         ["--seed", "7"],
     ],
 )

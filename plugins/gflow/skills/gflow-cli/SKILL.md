@@ -155,11 +155,12 @@ gflow video edit <file|media-or-wf-UUID> "<prompt>" [--ref <IMG|UUID> ...] [--ch
                  [--model omni-1.2|omni-flash] [--aspect 9:16|16:9] [--resolution 360p|720p] \
                  [--max-credits N] [--dry-run] [--project ID] [--json]
                  # flow.google.com direct jIps6 V2V edit supporting existing remote clip UUIDs (catalogued or uncatalogued) + 0-5 local/UUID --ref images + --character + 360p/720p + pre-submit HTrJv --max-credits cap & 0-credit --dry-run; MCP: gflow_edit_video
-gflow video extend <file|media-or-wf-UUID> [PROMPT ...] [--prompts-file FILE] [--segments N] \
+gflow video extend <file|media-or-wf-UUID|last> [PROMPT ...] [--prompts-file FILE] [--segments N] \
+                   [--scene <scene-id|title> | --resume-from <scene-id|title>] [--at INDEX] \
                    [--ref <IMG|UUID> ...] [--character ID_OR_NAME]... [--duration 3..10] \
                    [--resolution 360p|720p] [--aspect 9:16|16:9] [--max-credits N] [--dry-run] \
                    [--out-dir DIR] [--out-file FILE] [--stitch] [--project ID] [--yes] [--json]
-                   # on flow.google.com supports multi-segment extend chains (1..30 segments via direct fZytfe chaining each segment's output media_id into the next), cumulative pre-submit HTrJv --max-credits guard before segment 1, partial-chain preservation (exit 21), optional local credit-free --stitch, and live 0-credit --dry-run
+                   # on flow.google.com supports standalone & in-scene multi-segment extend chains (1..30 segments via direct fZytfe; --scene/--resume-from writes directly onto a Flow scene via UM[3]=[scene_id, pos], accepts SOURCE='last' to continue the scene's final clip, and exports the composed scene at 0 cr when --out-file is set), cumulative pre-submit HTrJv --max-credits guard before segment 1, partial-chain preservation (exit 21), in-place-safe --stitch, and live 0-credit --dry-run
 gflow video camera <file|media-or-wf-UUID> [--project ID] [--motion PRESET] [--position PRESET] \
                    [--prompt TEXT] [--ref <IMG|UUID> ...] [--character ID_OR_NAME]... \
                    [--model omni-1.2|omni-flash] [--aspect 9:16|16:9] [--resolution 360p|720p] \
@@ -228,15 +229,17 @@ gflow project rm <project-id> [--yes] [--profile NAME] [--json]       # permanen
 
 # Scenes (SceneBuilder / Timeline CRUD & export on flow.google.com; 0 credits for CRUD and 720p concat)
 # This is our modification. (This is made by Lumen.)
-gflow scene list --project <id> [--include-trashed] [--profile NAME] [-o table|json|id] [--json]  # lists scenes + ordered clips from Zzl0ze slot[4]/slot[6] (0 credits)
+gflow scene list --project <id> [--collection <id|name>] [--include-trashed] [--profile NAME] [-o table|json|id] [--json]  # lists scenes + ordered clips from Zzl0ze slot[4]/slot[6] (0 credits)
 gflow scene show <scene-id|title> --project <id> [--remote] [--profile NAME] [-o table|json|id] [--json]  # authoritative scene metadata + sorted clips via Zzl0ze + uwAyfb (also accepts --scene ID)
-gflow scene create --project <id> [--title "<name>"] [--aspect 16:9|9:16] [--clip UUID[:START-END]]... [CLIP_REFS...] \
-                   [--out-file extended.mp4] [--force] [--profile NAME] [-o table|json|id] [--json]  # creates empty or pre-populated scene via rqZuUc (+ GoMJte trims; --out-file runs 0-credit GjQLTd/IxdSwd concat)
+gflow scene create --project <id> [--title "<name>"] [--aspect 16:9|9:16] [--collection <id|name>] [--clip UUID[:START-END]]... [CLIP_REFS...] \
+                   [--out-file extended.mp4] [--force] [--profile NAME] [-o table|json|id] [--json]  # creates empty or pre-populated scene via rqZuUc (+ optional collection_id & GoMJte trims; --out-file runs 0-credit GjQLTd/IxdSwd concat)
 gflow scene edit <scene-id|title> --project <id> [--title "<name>"] [--aspect 16:9|9:16] \
+                 [--collection <id|name> | --remove-from-collection] \
                  [--favorite|--unfavorite] [--add-clip UUID]... [--at INDEX] \
                  [--split CLIP_SEL:SECONDS] [--trim CLIP_SEL:START:END]... \
                  [--reorder CLIP_SEL,...] [--rm-clip CLIP_SEL]... \
-                 [--profile NAME] [-o table|json|id] [--json]  # edits scene metadata via BpMsoe and clips via oWTRd/GoMJte (0 credits; flow.google.com exposes no Jump-To transition RPC)
+                 [--profile NAME] [-o table|json|id] [--json]  # edits scene metadata via BpMsoe, collection membership via kVdhHf (slot 7), and clips via oWTRd/GoMJte (0 credits; flow.google.com exposes no Jump-To transition RPC)
+gflow scene copy <scene-id|title> --project <id> [--title "<name>"] [--collection <id|name>] [--target-project <id>] [--profile NAME] [-o table|json|id] [--json]  # duplicates a scene via OSd63c (0 credits)
 gflow scene rm <scene-id|title> --project <id> [--trash] [--yes] [--profile NAME] [-o table|json|id] [--json]  # permanently deletes scene via cz8Z4b (or soft-archives with --trash via BpMsoe); --yes required non-interactively
 gflow scene export <scene-id|title> --project <id> [--resolution 720p|1080p|4k] \
                    [--out-file FILE | --out DIR] [--force] [--max-credits N] [--no-max-credits] \
