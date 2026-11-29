@@ -178,6 +178,9 @@ def emit_scene_detail(scene: RemoteScene) -> None:
         f"Fav: {'yes' if scene.is_favorited else 'no'}  "
         f"Trashed: {'yes' if scene.is_archived else 'no'}"
     )
+    # This is made by Lumen.
+    if scene.parent_collection_id:
+        console.print(f"  Collection: {scene.parent_collection_id}")
     if not scene.clips:
         console.print("  [dim](empty timeline: 0 clips)[/dim]")
         return
@@ -252,6 +255,7 @@ async def run_migrated_create(
     trims: Sequence[tuple[float | None, float | None]],
     title: str | None = None,
     aspect_ratio: str | None = None,
+    collection_ref: str | None = None,
     output: Path | None = None,
     as_json: bool = False,
     output_format: str = "table",
@@ -268,6 +272,7 @@ async def run_migrated_create(
             initial_trims=trims,
             title=title,
             aspect_ratio=aspect_ratio,
+            collection_id=collection_ref,
         )
         if not quiet:
             emit_scene_detail(created)
@@ -430,6 +435,33 @@ async def run_migrated_show(
 # ---------------------------------------------------------------------------
 
 
+# This is made by Lumen.
+def _parse_reorder_trims_split(
+    reorder: str | None, trims: tuple[str, ...], split_raw: str | None
+) -> tuple[tuple[str, ...] | None, tuple[tuple[str, float, float], ...], tuple[str, float] | None]:
+    reorder_tuple: tuple[str, ...] | None = None
+    if reorder is not None:
+        tokens = tuple(tok.strip() for tok in reorder.split(",") if tok.strip())
+        if not tokens:
+            raise click.BadParameter(
+                "--reorder must list comma-separated clip IDs or indices.", param_hint="--reorder"
+            )
+        reorder_tuple = tokens
+    parsed_trims: list[tuple[str, float, float]] = []
+    for raw_trim in trims:
+        try:
+            parsed_trims.append(parse_trim_spec(raw_trim))
+        except ValueError as exc:
+            raise click.BadParameter(str(exc), param_hint="--trim") from exc
+    parsed_split: tuple[str, float] | None = None
+    if split_raw is not None:
+        try:
+            parsed_split = parse_split_spec(split_raw)
+        except ValueError as exc:
+            raise click.BadParameter(str(exc), param_hint="--split") from exc
+    return reorder_tuple, tuple(parsed_trims), parsed_split
+
+
 def _parse_edit_cli_args(
     *,
     title: str | None,
@@ -441,8 +473,17 @@ def _parse_edit_cli_args(
     reorder: str | None,
     trims: tuple[str, ...],
     split_raw: str | None,
+    collection_ref: str | None = None,
+    remove_from_collection: bool = False,
 ) -> lumen_scenes.SceneEditRequest:
     clean_title = _require_non_blank(title, param_hint="--title") if title is not None else None
+    clean_col = (
+        _require_non_blank(collection_ref, param_hint="--collection")
+        if collection_ref is not None
+        else None
+    )
+    if clean_col is not None and remove_from_collection:
+        raise click.UsageError("Pass either --collection or --remove-from-collection, not both.")
     clean_add = tuple(_require_non_blank(c, param_hint="--add-clip") for c in add_clips)
     clean_rm = tuple(_require_non_blank(c, param_hint="--rm-clip") for c in rm_clips)
     if insert_at is not None and not clean_add:
@@ -450,30 +491,9 @@ def _parse_edit_cli_args(
     if insert_at is not None and insert_at < 0:
         raise click.BadParameter("--at must be >= 0.", param_hint="--at")
 
-    reorder_tuple: tuple[str, ...] | None = None
-    if reorder is not None:
-        tokens = tuple(tok.strip() for tok in reorder.split(",") if tok.strip())
-        if not tokens:
-            raise click.BadParameter(
-                "--reorder must list comma-separated clip IDs or indices.",
-                param_hint="--reorder",
-            )
-        reorder_tuple = tokens
-
-    parsed_trims: list[tuple[str, float, float]] = []
-    for raw_trim in trims:
-        try:
-            parsed_trims.append(parse_trim_spec(raw_trim))
-        except ValueError as exc:
-            raise click.BadParameter(str(exc), param_hint="--trim") from exc
-
-    parsed_split: tuple[str, float] | None = None
-    if split_raw is not None:
-        try:
-            parsed_split = parse_split_spec(split_raw)
-        except ValueError as exc:
-            raise click.BadParameter(str(exc), param_hint="--split") from exc
-
+    reorder_tuple, parsed_trims, parsed_split = _parse_reorder_trims_split(
+        reorder, trims, split_raw
+    )
     req = lumen_scenes.SceneEditRequest(
         title=clean_title,
         aspect_ratio=aspect,
@@ -482,13 +502,16 @@ def _parse_edit_cli_args(
         insert_at=insert_at,
         rm_clips=clean_rm,
         reorder=reorder_tuple,
-        trims=tuple(parsed_trims),
+        trims=parsed_trims,
         split_spec=parsed_split,
+        collection_ref=clean_col,
+        remove_from_collection=remove_from_collection,
     )
     if not req.has_changes():
         raise click.UsageError(
             "Provide at least one edit option (--title, --aspect, --add-clip, --rm-clip, "
-            "--reorder, --trim, --split, or --favorite/--unfavorite)."
+            "--reorder, --trim, --split, --collection, --remove-from-collection, or "
+            "--favorite/--unfavorite)."
         )
     return req
 
@@ -509,24 +532,43 @@ def _parse_edit_cli_args(
     default=False,
     help="Include scenes currently in Flow's bin/trash.",
 )
+# This is made by Lumen.
+@click.option(
+    "--collection",
+    "collection_ref",
+    default=None,
+    metavar="ID_OR_NAME",
+    help="Filter scenes belonging to this Flow collection ID or display name.",
+)
 @click.option("--profile", default=None, help="Profile name.")
 @output_format_option(default="table", help="Output format (json|table|id).")
 def list_subcommand(
     project_id: str,
     include_trashed: bool,
+    collection_ref: str | None,
     profile: str | None,
     output_format: str = "table",
     as_json: bool = False,
 ) -> None:
     """List all scenes in a Flow project on flow.google.com (0 credits)."""
+    clean_col = (
+        _require_non_blank(collection_ref, param_hint="--collection")
+        if collection_ref is not None
+        else None
+    )
     is_json = as_json or output_format == OutputFormat.JSON.value
     profile_name = _resolve_profile(profile)
     pdir = _make_provider_dir(profile_name)
 
     async def _act() -> None:
-        scenes = await lumen_scenes.list_remote_scenes(
-            pdir, project_id, include_archived=include_trashed
-        )
+        if clean_col is not None:
+            scenes = await lumen_scenes.list_remote_scenes(
+                pdir, project_id, include_archived=include_trashed, collection_ref=clean_col
+            )
+        else:
+            scenes = await lumen_scenes.list_remote_scenes(
+                pdir, project_id, include_archived=include_trashed
+            )
         if is_json:
             json_output.emit(
                 {
@@ -613,6 +655,21 @@ def list_subcommand(
     default=None,
     help="Mark or unmark the scene as a favorite.",
 )
+# This is made by Lumen.
+@click.option(
+    "--collection",
+    "collection_ref",
+    default=None,
+    metavar="ID_OR_NAME",
+    help="Move the scene into this Flow collection ID or display name.",
+)
+@click.option(
+    "--remove-from-collection",
+    "remove_from_collection",
+    is_flag=True,
+    default=False,
+    help="Remove the scene from its parent collection back to the root project grid.",
+)
 @click.option("--profile", default=None, help="Profile name.")
 @output_format_option(default="table", help="Output format (json|table|id).")
 def edit_subcommand(
@@ -627,6 +684,8 @@ def edit_subcommand(
     trims: tuple[str, ...],
     split_raw: str | None,
     favorite: bool | None,
+    collection_ref: str | None,
+    remove_from_collection: bool,
     profile: str | None,
     output_format: str = "table",
     as_json: bool = False,
@@ -643,6 +702,8 @@ def edit_subcommand(
         reorder=reorder,
         trims=trims,
         split_raw=split_raw,
+        collection_ref=collection_ref,
+        remove_from_collection=remove_from_collection,
     )
     is_json = as_json or output_format == OutputFormat.JSON.value
     profile_name = _resolve_profile(profile)
@@ -842,9 +903,87 @@ def export_subcommand(
 
 
 # This is made by Lumen.
+@spends_credits(False)
+@click.command("copy")
+@click.argument("scene_ref", metavar="SCENE_ID")
+@click.option(
+    "--project",
+    "project_id",
+    required=True,
+    callback=_validate_project_id,
+    help="Flow project ID that owns the source scene.",
+)
+@click.option("--title", default=None, help="Optional title for the copied scene.")
+@click.option(
+    "--collection",
+    "collection_ref",
+    default=None,
+    metavar="ID_OR_NAME",
+    help="Optional Flow collection ID or display name for the copied scene.",
+)
+@click.option(
+    "--target-project",
+    "target_project_id",
+    default=None,
+    callback=_validate_project_id,
+    help="Optional destination Flow project ID (defaults to --project).",
+)
+@click.option("--profile", default=None, help="Profile name.")
+@output_format_option(default="table", help="Output format (json|table|id).")
+def copy_subcommand(
+    scene_ref: str,
+    project_id: str,
+    title: str | None,
+    collection_ref: str | None,
+    target_project_id: str | None,
+    profile: str | None,
+    output_format: str = "table",
+    as_json: bool = False,
+) -> None:
+    """Duplicate a Flow scene via OSd63c on flow.google.com (0 credits)."""
+    clean_ref = _require_non_blank(scene_ref, param_hint="SCENE_ID")
+    clean_title = _require_non_blank(title, param_hint="--title") if title is not None else None
+    clean_col = (
+        _require_non_blank(collection_ref, param_hint="--collection")
+        if collection_ref is not None
+        else None
+    )
+    is_json = as_json or output_format == OutputFormat.JSON.value
+    profile_name = _resolve_profile(profile)
+    pdir = _make_provider_dir(profile_name)
+
+    async def _act() -> None:
+        copied = await lumen_scenes.copy_remote_scene(
+            pdir,
+            clean_ref,
+            project_id,
+            target_project_id=target_project_id,
+            target_collection_ref=clean_col,
+            new_title=clean_title,
+        )
+        if is_json:
+            json_output.emit(
+                {
+                    "status": "ok",
+                    "source": "remote",
+                    "profile": profile_name,
+                    **copied.to_dict(),
+                    "charged": "no",
+                }
+            )
+        elif output_format == OutputFormat.ID.value:
+            click.echo(copied.scene_id)
+        else:
+            emit_scene_detail(copied)
+
+    run_with_handlers(_act, cli_command="scene copy", as_json=is_json, output_format=output_format)
+
+
+# This is made by Lumen.
 def register_lumen_scene_commands(scene_group: click.Group) -> None:
     """Register Slice 3.3 SceneBuilder CRUD & export subcommands on ``gflow scene``."""
     scene_group.add_command(list_subcommand, "list")
     scene_group.add_command(edit_subcommand, "edit")
+    scene_group.add_command(copy_subcommand, "copy")
     scene_group.add_command(rm_subcommand, "rm")
     scene_group.add_command(export_subcommand, "export")

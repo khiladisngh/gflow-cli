@@ -97,6 +97,8 @@ BATCH_DELETE_RPC = "cz8Z4b"
 _SLOT_COLLECTIONS = 0
 _SLOT_WORKFLOWS = 1
 _SLOT_MEDIA = 2
+# This is made by Lumen.
+_SLOT_SCENES = 4
 _SLOT_ENTITIES = 5
 
 
@@ -117,6 +119,8 @@ class RemoteCollection:
     item_count: int = 0
     workflow_ids: tuple[str, ...] = ()
     media_ids: tuple[str, ...] = ()
+    # This is made by Lumen.
+    scene_ids: tuple[str, ...] = ()
     thumbnail_media_id: str | None = None
     created_at: str | None = None
     updated_at: str | None = None
@@ -131,6 +135,8 @@ class RemoteCollection:
             "item_count": self.item_count,
             "workflow_ids": list(self.workflow_ids),
             "media_ids": list(self.media_ids),
+            # This is made by Lumen.
+            "scene_ids": list(self.scene_ids),
             "thumbnail_media_id": self.thumbnail_media_id,
             "created_at": self.created_at,
             "updated_at": self.updated_at,
@@ -140,23 +146,27 @@ class RemoteCollection:
 # This is made by Lumen.
 @dataclass(frozen=True)
 class RemoteCollectionDetail:
-    """Collection metadata together with its contained :class:`RemoteMediaItem` rows."""
+    """Collection metadata together with its contained media items and scenes."""
 
     collection: RemoteCollection
     items: tuple[lumen_media.RemoteMediaItem, ...]
+    # This is made by Lumen.
+    scenes: tuple[dict[str, Any], ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize for ``--json`` output (zero signed URL leaks via ``RemoteMediaItem``)."""
         return {
             **self.collection.to_dict(),
             "items": [item.to_dict() for item in self.items],
+            # This is made by Lumen.
+            "scenes": list(self.scenes),
         }
 
 
 # This is made by Lumen.
 @dataclass(frozen=True)
 class CollectionMembershipResult:
-    """Result of ``kVdhHf`` adding/moving items into or removing items from a collection."""
+    """Result of ``kVdhHf`` adding/moving items or scenes into or out of a collection."""
 
     collection_id: str
     name: str
@@ -164,10 +174,12 @@ class CollectionMembershipResult:
     action: str
     workflow_ids: tuple[str, ...]
     media_ids: tuple[str, ...]
+    # This is made by Lumen.
+    scene_ids: tuple[str, ...] = ()
 
     @property
     def item_count(self) -> int:
-        return len(self.workflow_ids)
+        return len(self.workflow_ids) + len(self.scene_ids)
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize for ``--json`` output."""
@@ -179,6 +191,8 @@ class CollectionMembershipResult:
             "item_count": self.item_count,
             "workflow_ids": list(self.workflow_ids),
             "media_ids": list(self.media_ids),
+            # This is made by Lumen.
+            "scene_ids": list(self.scene_ids),
         }
 
 
@@ -195,8 +209,12 @@ class CollectionDeleteResult:
     ungrouped_workflow_ids: tuple[str, ...] = ()
     ungrouped_media_ids: tuple[str, ...] = ()
     ungrouped_child_collection_ids: tuple[str, ...] = ()
+    # This is made by Lumen.
+    ungrouped_scene_ids: tuple[str, ...] = ()
     deleted_workflow_ids: tuple[str, ...] = ()
     deleted_media_ids: tuple[str, ...] = ()
+    # This is made by Lumen.
+    deleted_scene_ids: tuple[str, ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize for ``--json`` output."""
@@ -209,8 +227,11 @@ class CollectionDeleteResult:
             "ungrouped_workflow_ids": list(self.ungrouped_workflow_ids),
             "ungrouped_media_ids": list(self.ungrouped_media_ids),
             "ungrouped_child_collection_ids": list(self.ungrouped_child_collection_ids),
+            # This is made by Lumen.
+            "ungrouped_scene_ids": list(self.ungrouped_scene_ids),
             "deleted_workflow_ids": list(self.deleted_workflow_ids),
             "deleted_media_ids": list(self.deleted_media_ids),
+            "deleted_scene_ids": list(self.deleted_scene_ids),
         }
 
 
@@ -368,8 +389,31 @@ def _index_active_members(
 
 
 # This is made by Lumen.
+def _index_active_scenes(top: list[Any]) -> dict[str, list[dict[str, Any]]]:
+    col_scenes: dict[str, list[dict[str, Any]]] = {}
+    for raw_sc in _as_list(_at(top, _SLOT_SCENES)) or []:
+        sid = _as_str(_at(raw_sc, 0))
+        cid = _as_str(_at(raw_sc, 6))
+        if sid is None or cid is None:
+            continue
+        if _at(raw_sc, 7, 0) in (True, 1):
+            continue
+        col_scenes.setdefault(cid, []).append(
+            {
+                "scene_id": sid,
+                "title": _as_str(_at(raw_sc, 1)) or "Untitled scene",
+                "parent_collection_id": cid,
+                "is_favorited": _at(raw_sc, 7, 1) in (True, 1),
+                "created_at": _parse_proto_timestamp(_at(raw_sc, 3)),
+                "updated_at": _parse_proto_timestamp(_at(raw_sc, 4)),
+            }
+        )
+    return col_scenes
+
+
+# This is made by Lumen.
 def parse_project_collections(project_id: str, zzl0ze_payload: object) -> list[RemoteCollection]:
-    """Decode ``Zzl0ze`` slots 0/1/2 into newest-first :class:`RemoteCollection` rows."""
+    """Decode ``Zzl0ze`` slots 0/1/2/4 into newest-first :class:`RemoteCollection` rows."""
     top = _as_list(zzl0ze_payload)
     if top is None:
         raise WireFormatError(
@@ -377,6 +421,7 @@ def parse_project_collections(project_id: str, zzl0ze_payload: object) -> list[R
             route=f"batchexecute:{PROJECT_READ_RPC}",
         )
     col_workflows, col_media = _index_active_members(top)
+    col_scenes = _index_active_scenes(top)
     collections: list[RemoteCollection] = []
     for raw_col in _as_list(_at(top, _SLOT_COLLECTIONS)) or []:
         if _at(raw_col, 2, 2) in (True, 1):
@@ -386,15 +431,17 @@ def parse_project_collections(project_id: str, zzl0ze_payload: object) -> list[R
         )
         wfs = tuple(col_workflows.get(base.collection_id, ()))
         mids = tuple(col_media.get(base.collection_id, ()))
+        sids = tuple(sc["scene_id"] for sc in col_scenes.get(base.collection_id, ()))
         collections.append(
             RemoteCollection(
                 collection_id=base.collection_id,
                 project_id=base.project_id,
                 name=base.name,
                 parent_id=base.parent_id,
-                item_count=len(wfs),
+                item_count=len(wfs) + len(sids),
                 workflow_ids=wfs,
                 media_ids=mids,
+                scene_ids=sids,
                 thumbnail_media_id=base.thumbnail_media_id,
                 created_at=base.created_at,
                 updated_at=base.updated_at,
@@ -524,68 +571,78 @@ def parse_delete_collection_response(payload: object) -> bool:
     return True
 
 
+# This is made by Lumen.
+def _collect_matching_scenes(top: list[Any], col_ids: set[str]) -> list[str]:
+    return [
+        sid
+        for raw_sc in _as_list(_at(top, _SLOT_SCENES)) or []
+        if (sid := _as_str(_at(raw_sc, 0))) is not None and _as_str(_at(raw_sc, 6)) in col_ids
+    ]
+
+
+# This is made by Lumen.
 def _collect_direct_contents(
     zzl0ze_payload: object, collection_id: str
-) -> tuple[list[str], list[str], list[str], list[str]]:
-    """Return direct ``(workflow_ids, media_ids, child_collection_ids, entity_ids)``."""
+) -> tuple[list[str], list[str], list[str], list[str], list[str]]:
+    """Return direct ``(workflow_ids, media_ids, child_collection_ids, entity_ids, scene_ids)``."""
     top = _as_list(zzl0ze_payload) or []
-    wfs: list[str] = []
-    for raw_wf in _as_list(_at(top, _SLOT_WORKFLOWS)) or []:
-        wf_id = _as_str(_at(raw_wf, 0))
-        if wf_id is not None and _as_str(_at(raw_wf, 1)) == collection_id:
-            wfs.append(wf_id)
+    wfs = [
+        wf_id
+        for raw_wf in _as_list(_at(top, _SLOT_WORKFLOWS)) or []
+        if (wf_id := _as_str(_at(raw_wf, 0))) is not None
+        and _as_str(_at(raw_wf, 1)) == collection_id
+    ]
     wf_set = set(wfs)
-    mids: list[str] = []
-    for raw_media in _as_list(_at(top, _SLOT_MEDIA)) or []:
-        mid = _as_str(_at(raw_media, 0))
-        wf_id = _as_str(_at(raw_media, 2))
-        if mid is not None and wf_id in wf_set:
-            mids.append(mid)
-    child_cols: list[str] = []
-    for raw_col in _as_list(_at(top, _SLOT_COLLECTIONS)) or []:
-        cid = _as_str(_at(raw_col, 0))
-        if cid is not None and _as_str(_at(raw_col, 1)) == collection_id:
-            child_cols.append(cid)
-    entities: list[str] = []
-    for raw_ent in _as_list(_at(top, _SLOT_ENTITIES)) or []:
-        ent_id = _as_str(_at(raw_ent, 0))
-        if ent_id is not None and _as_str(_at(raw_ent, 2)) == collection_id:
-            entities.append(ent_id)
-    return wfs, mids, child_cols, entities
+    mids = [
+        mid
+        for raw_media in _as_list(_at(top, _SLOT_MEDIA)) or []
+        if (mid := _as_str(_at(raw_media, 0))) is not None and _as_str(_at(raw_media, 2)) in wf_set
+    ]
+    child_cols = [
+        cid
+        for raw_col in _as_list(_at(top, _SLOT_COLLECTIONS)) or []
+        if (cid := _as_str(_at(raw_col, 0))) is not None
+        and _as_str(_at(raw_col, 1)) == collection_id
+    ]
+    entities = [
+        ent_id
+        for raw_ent in _as_list(_at(top, _SLOT_ENTITIES)) or []
+        if (ent_id := _as_str(_at(raw_ent, 0))) is not None
+        and _as_str(_at(raw_ent, 2)) == collection_id
+    ]
+    return wfs, mids, child_cols, entities, _collect_matching_scenes(top, {collection_id})
 
 
+# This is made by Lumen.
 def _collect_subtree_media(
     zzl0ze_payload: object, root_collection_id: str
-) -> tuple[list[str], list[str]]:
-    """Return all ``(workflow_ids, media_ids)`` inside ``root_collection_id`` and descendants."""
+) -> tuple[list[str], list[str], list[str]]:
+    """Return all ``(workflow_ids, media_ids, scene_ids)`` inside ``root_collection_id``."""
     top = _as_list(zzl0ze_payload) or []
     parent_map: dict[str, list[str]] = {}
     for raw_col in _as_list(_at(top, _SLOT_COLLECTIONS)) or []:
-        cid = _as_str(_at(raw_col, 0))
-        pid = _as_str(_at(raw_col, 1))
+        cid, pid = _as_str(_at(raw_col, 0)), _as_str(_at(raw_col, 1))
         if cid is not None and pid is not None:
             parent_map.setdefault(pid, []).append(cid)
     subtree: set[str] = set()
     stack = [root_collection_id]
     while stack:
         cur = stack.pop()
-        if cur in subtree:
-            continue
-        subtree.add(cur)
-        stack.extend(parent_map.get(cur, ()))
-    wfs: list[str] = []
-    for raw_wf in _as_list(_at(top, _SLOT_WORKFLOWS)) or []:
-        wf_id = _as_str(_at(raw_wf, 0))
-        if wf_id is not None and _as_str(_at(raw_wf, 1)) in subtree:
-            wfs.append(wf_id)
+        if cur not in subtree:
+            subtree.add(cur)
+            stack.extend(parent_map.get(cur, ()))
+    wfs = [
+        wf_id
+        for raw_wf in _as_list(_at(top, _SLOT_WORKFLOWS)) or []
+        if (wf_id := _as_str(_at(raw_wf, 0))) is not None and _as_str(_at(raw_wf, 1)) in subtree
+    ]
     wf_set = set(wfs)
-    mids: list[str] = []
-    for raw_media in _as_list(_at(top, _SLOT_MEDIA)) or []:
-        mid = _as_str(_at(raw_media, 0))
-        wf_id = _as_str(_at(raw_media, 2))
-        if mid is not None and wf_id in wf_set:
-            mids.append(mid)
-    return wfs, mids
+    mids = [
+        mid
+        for raw_media in _as_list(_at(top, _SLOT_MEDIA)) or []
+        if (mid := _as_str(_at(raw_media, 0))) is not None and _as_str(_at(raw_media, 2)) in wf_set
+    ]
+    return wfs, mids, _collect_matching_scenes(top, subtree)
 
 
 # ---------------------------------------------------------------------------
@@ -944,24 +1001,44 @@ async def _resolve_single_item(
     )
 
 
-async def _resolve_item_ids(
+# This is made by Lumen.
+def _index_scene_ids(zzl0ze_payload: object) -> set[str]:
+    top = _as_list(zzl0ze_payload) or []
+    return {
+        sid
+        for raw_sc in _as_list(_at(top, _SLOT_SCENES)) or []
+        if (sid := _as_str(_at(raw_sc, 0))) is not None
+    }
+
+
+# This is made by Lumen.
+async def _resolve_mixed_item_ids(
     caller: _RpcCaller,
     item_ids: Sequence[str],
     project_id: str,
     zzl0ze_payload: object,
-) -> tuple[list[str], list[str]]:
-    """Resolve media/workflow IDs into deduplicated ``(workflow_ids, media_ids)``."""
+) -> tuple[list[str], list[str], list[str]]:
+    """Resolve media, workflow, or scene IDs into ``(workflow_ids, media_ids, scene_ids)``."""
     by_media, by_wf = _build_item_indexes(project_id, zzl0ze_payload)
+    known_scenes = _index_scene_ids(zzl0ze_payload)
     seen_wfs: set[str] = set()
+    seen_scenes: set[str] = set()
     workflow_ids: list[str] = []
     media_ids: list[str] = []
+    scene_ids: list[str] = []
     for raw_id in item_ids:
-        mid, wf_id = await _resolve_single_item(caller, raw_id, project_id, by_media, by_wf)
+        clean = raw_id.strip()
+        if clean in known_scenes and clean not in by_media and clean not in by_wf:
+            if clean not in seen_scenes:
+                seen_scenes.add(clean)
+                scene_ids.append(clean)
+            continue
+        mid, wf_id = await _resolve_single_item(caller, clean, project_id, by_media, by_wf)
         if wf_id not in seen_wfs:
             seen_wfs.add(wf_id)
             workflow_ids.append(wf_id)
             media_ids.append(mid)
-    return workflow_ids, media_ids
+    return workflow_ids, media_ids, scene_ids
 
 
 # ---------------------------------------------------------------------------
@@ -1023,7 +1100,9 @@ async def show_remote_collection(
             for item in all_media
             if not item.is_trashed and col.collection_id in item.collection_ids
         )
-        return RemoteCollectionDetail(collection=col, items=items)
+        # This is made by Lumen.
+        scenes = tuple(_index_active_scenes(_as_list(raw) or []).get(col.collection_id, ()))
+        return RemoteCollectionDetail(collection=col, items=items, scenes=scenes)
 
     return await _run_with_fallback(
         profile_dir,
@@ -1050,6 +1129,8 @@ async def create_remote_collection(
     async def _exec(caller: _RpcCaller) -> RemoteCollection:
         resolved_wfs: list[str] = []
         resolved_mids: list[str] = []
+        # This is made by Lumen.
+        resolved_scenes: list[str] = []
         if item_ids:
             zzl = await caller(
                 PROJECT_READ_RPC,
@@ -1057,7 +1138,9 @@ async def create_remote_collection(
                 source_path,
                 f"Project {project_id!r}",
             )
-            resolved_wfs, resolved_mids = await _resolve_item_ids(caller, item_ids, project_id, zzl)
+            resolved_wfs, resolved_mids, resolved_scenes = await _resolve_mixed_item_ids(
+                caller, item_ids, project_id, zzl
+            )
         raw_created = await caller(
             CREATE_COLLECTION_RPC,
             build_create_collection_payload(project_id, name, parent_id=parent_id),
@@ -1065,11 +1148,16 @@ async def create_remote_collection(
             f"Project {project_id!r}",
         )
         created = parse_create_collection_response(raw_created, project_id=project_id)
-        if not resolved_wfs:
+        if not resolved_wfs and not resolved_scenes:
             return created
         raw_moved = await caller(
             MOVE_COLLECTION_ITEMS_RPC,
-            build_move_items_payload(project_id, created.collection_id, workflow_ids=resolved_wfs),
+            build_move_items_payload(
+                project_id,
+                created.collection_id,
+                workflow_ids=resolved_wfs,
+                scene_ids=resolved_scenes,
+            ),
             source_path,
             f"Collection {created.collection_id!r}",
         )
@@ -1078,14 +1166,16 @@ async def create_remote_collection(
         )
         final_wfs = tuple(echoed_wfs or resolved_wfs)
         final_mids = tuple(echoed_mids or resolved_mids)
+        final_scenes = tuple(resolved_scenes)
         return RemoteCollection(
             collection_id=created.collection_id,
             project_id=created.project_id,
             name=created.name,
             parent_id=created.parent_id,
-            item_count=len(final_wfs),
+            item_count=len(final_wfs) + len(final_scenes),
             workflow_ids=final_wfs,
             media_ids=final_mids,
+            scene_ids=final_scenes,
             thumbnail_media_id=created.thumbnail_media_id,
             created_at=created.created_at,
             updated_at=created.updated_at,
@@ -1139,6 +1229,8 @@ async def rename_remote_collection(
             item_count=existing.item_count,
             workflow_ids=existing.workflow_ids,
             media_ids=existing.media_ids,
+            # This is made by Lumen.
+            scene_ids=existing.scene_ids,
             thumbnail_media_id=updated.thumbnail_media_id or existing.thumbnail_media_id,
             created_at=updated.created_at or existing.created_at,
             updated_at=updated.updated_at,
@@ -1175,10 +1267,15 @@ async def add_items_to_collection(
         col = resolve_collection_ref(
             parse_project_collections(project_id, zzl), collection_ref, project_id=project_id
         )
-        wf_ids, media_ids = await _resolve_item_ids(caller, item_ids, project_id, zzl)
+        # This is made by Lumen.
+        wf_ids, media_ids, scene_ids = await _resolve_mixed_item_ids(
+            caller, item_ids, project_id, zzl
+        )
         raw = await caller(
             MOVE_COLLECTION_ITEMS_RPC,
-            build_move_items_payload(project_id, col.collection_id, workflow_ids=wf_ids),
+            build_move_items_payload(
+                project_id, col.collection_id, workflow_ids=wf_ids, scene_ids=scene_ids
+            ),
             source_path,
             f"Collection {col.collection_id!r}",
         )
@@ -1192,6 +1289,7 @@ async def add_items_to_collection(
             action="add",
             workflow_ids=tuple(echoed_wfs or wf_ids),
             media_ids=tuple(echoed_mids or media_ids),
+            scene_ids=tuple(scene_ids),
         )
 
     return await _run_with_fallback(
@@ -1225,10 +1323,13 @@ async def remove_items_from_collection(
         col = resolve_collection_ref(
             parse_project_collections(project_id, zzl), collection_ref, project_id=project_id
         )
-        wf_ids, media_ids = await _resolve_item_ids(caller, item_ids, project_id, zzl)
+        # This is made by Lumen.
+        wf_ids, media_ids, scene_ids = await _resolve_mixed_item_ids(
+            caller, item_ids, project_id, zzl
+        )
         raw = await caller(
             MOVE_COLLECTION_ITEMS_RPC,
-            build_move_items_payload(project_id, None, workflow_ids=wf_ids),
+            build_move_items_payload(project_id, None, workflow_ids=wf_ids, scene_ids=scene_ids),
             source_path,
             f"Collection {col.collection_id!r}",
         )
@@ -1240,6 +1341,7 @@ async def remove_items_from_collection(
             action="remove",
             workflow_ids=tuple(echoed_wfs or wf_ids),
             media_ids=tuple(echoed_mids or media_ids),
+            scene_ids=tuple(scene_ids),
         )
 
     return await _run_with_fallback(
@@ -1274,7 +1376,8 @@ async def delete_remote_collection(
             parse_project_collections(project_id, zzl), collection_ref, project_id=project_id
         )
         if delete_items:
-            del_wfs, del_mids = _collect_subtree_media(zzl, col.collection_id)
+            # This is made by Lumen.
+            del_wfs, del_mids, del_scenes = _collect_subtree_media(zzl, col.collection_id)
             raw_del = await caller(
                 BATCH_DELETE_RPC,
                 build_delete_collection_payload(project_id, col.collection_id),
@@ -1290,10 +1393,12 @@ async def delete_remote_collection(
                 items_deleted=True,
                 deleted_workflow_ids=tuple(del_wfs),
                 deleted_media_ids=tuple(del_mids),
+                deleted_scene_ids=tuple(del_scenes),
             )
 
-        wfs, mids, child_cols, entities = _collect_direct_contents(zzl, col.collection_id)
-        if wfs or child_cols or entities:
+        # This is made by Lumen.
+        wfs, mids, child_cols, entities, scenes = _collect_direct_contents(zzl, col.collection_id)
+        if wfs or child_cols or entities or scenes:
             raw_move = await caller(
                 MOVE_COLLECTION_ITEMS_RPC,
                 build_move_items_payload(
@@ -1302,6 +1407,7 @@ async def delete_remote_collection(
                     workflow_ids=wfs,
                     child_collection_ids=child_cols,
                     entity_ids=entities,
+                    scene_ids=scenes,
                 ),
                 source_path,
                 f"Collection {col.collection_id!r}",
@@ -1323,6 +1429,7 @@ async def delete_remote_collection(
             ungrouped_workflow_ids=tuple(wfs),
             ungrouped_media_ids=tuple(mids),
             ungrouped_child_collection_ids=tuple(child_cols),
+            ungrouped_scene_ids=tuple(scenes),
         )
 
     return await _run_with_fallback(

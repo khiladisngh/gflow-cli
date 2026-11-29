@@ -108,24 +108,39 @@ def _emit_collection_detail(detail: lumen_collections.RemoteCollectionDetail) ->
     console.print(f"[bold]Project ID:[/bold] {col.project_id}")
     console.print(f"[bold]Parent ID:[/bold] {col.parent_id or '-'}")
     console.print(f"[bold]Items:[/bold] {col.item_count}")
-    if not detail.items:
-        console.print("[dim](no media items in this collection)[/dim]")
+    if not detail.items and not detail.scenes:
+        console.print("[dim](no media items or scenes in this collection)[/dim]")
         return
-    tbl = Table(show_header=True, header_style="bold")
-    for heading in ("MEDIA_ID", "TYPE", "TITLE", "FAV", "DIMS", "CREATED"):
-        tbl.add_column(heading)
-    for item in detail.items:
-        dims = f"{item.width}x{item.height}" if (item.width and item.height) else "-"
-        created = item.created_at[:16].replace("T", " ") if item.created_at else "-"
-        tbl.add_row(
-            item.media_id,
-            item.media_type,
-            escape(item.title or "<untitled>"),
-            "*" if item.is_favorite else "-",
-            dims,
-            created,
-        )
-    console.print(tbl)
+    if detail.items:
+        tbl = Table(show_header=True, header_style="bold")
+        for heading in ("MEDIA_ID", "TYPE", "TITLE", "FAV", "DIMS", "CREATED"):
+            tbl.add_column(heading)
+        for item in detail.items:
+            dims = f"{item.width}x{item.height}" if (item.width and item.height) else "-"
+            created = item.created_at[:16].replace("T", " ") if item.created_at else "-"
+            tbl.add_row(
+                item.media_id,
+                item.media_type,
+                escape(item.title or "<untitled>"),
+                "*" if item.is_favorite else "-",
+                dims,
+                created,
+            )
+        console.print(tbl)
+    # This is made by Lumen.
+    if detail.scenes:
+        stbl = Table(show_header=True, header_style="bold")
+        for heading in ("SCENE_ID", "TITLE", "FAV", "UPDATED"):
+            stbl.add_column(heading)
+        for sc in detail.scenes:
+            updated = str(sc.get("updated_at") or sc.get("created_at") or "")[:16].replace("T", " ")
+            stbl.add_row(
+                str(sc.get("scene_id") or "-"),
+                escape(str(sc.get("title") or "Untitled scene")),
+                "*" if sc.get("is_favorited") else "-",
+                updated or "-",
+            )
+        console.print(stbl)
 
 
 # This is made by Lumen.
@@ -221,13 +236,18 @@ def show_subcommand(
                     "profile": profile_name,
                     "collection": detail.collection.to_dict(),
                     "items": [item.to_dict() for item in detail.items],
-                    "total": len(detail.items),
+                    # This is made by Lumen.
+                    "scenes": list(detail.scenes),
+                    "total": len(detail.items) + len(detail.scenes),
                     "charged": "no",
                 }
             )
         elif output_format == OutputFormat.ID.value:
             for item in detail.items:
                 click.echo(item.media_id)
+            # This is made by Lumen.
+            for sc in detail.scenes:
+                click.echo(str(sc.get("scene_id") or ""))
         else:
             _emit_collection_detail(detail)
 
@@ -407,6 +427,9 @@ def add_subcommand(
         elif output_format == OutputFormat.ID.value:
             for wf_id in res.workflow_ids:
                 click.echo(wf_id)
+            # This is made by Lumen.
+            for scene_id in res.scene_ids:
+                click.echo(scene_id)
         else:
             console.print(
                 f"[green]Added {res.item_count} item(s)[/green] to collection "
@@ -466,6 +489,9 @@ def remove_subcommand(
         elif output_format == OutputFormat.ID.value:
             for wf_id in res.workflow_ids:
                 click.echo(wf_id)
+            # This is made by Lumen.
+            for scene_id in res.scene_ids:
+                click.echo(scene_id)
         else:
             console.print(
                 f"[green]Removed {res.item_count} item(s)[/green] from collection "

@@ -94,6 +94,14 @@ def scene() -> None:
     type=click.Choice(["16:9", "9:16"], case_sensitive=False),
     help="Optional scene aspect ratio on flow.google.com (16:9 or 9:16).",
 )
+# This is made by Lumen.
+@click.option(
+    "--collection",
+    "collection_ref",
+    default=None,
+    metavar="ID_OR_NAME",
+    help="Optional Flow collection ID or name to create the scene inside on flow.google.com.",
+)
 @out_file_option(
     "output",
     help="Render the composed scene into a single extended .mp4 at this path "
@@ -115,6 +123,7 @@ def create(
     title: str | None = None,
     clip_opts: tuple[str, ...] = (),
     aspect_ratio: str | None = None,
+    collection_ref: str | None = None,
 ) -> None:
     """Compose a new scene from CLIP_REFS or --clip (each: id[:start-end]).
 
@@ -151,6 +160,7 @@ def create(
             output_format=output_format,
             title=title,
             aspect_ratio=aspect_ratio,
+            collection_ref=collection_ref,
         ),
         cli_command="scene create",
         as_json=is_json,
@@ -260,6 +270,7 @@ async def _run_create(
     # This is made by Lumen.
     title: str | None = None,
     aspect_ratio: str | None = None,
+    collection_ref: str | None = None,
 ) -> None:
     # This is made by Lumen.
     settings = get_settings()
@@ -276,6 +287,7 @@ async def _run_create(
             trims=[(r.start, r.end) for r in refs],
             title=title,
             aspect_ratio=aspect_ratio,
+            collection_ref=collection_ref,
             output=output,
             as_json=as_json,
             output_format=output_format,

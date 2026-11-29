@@ -177,7 +177,14 @@ def lumen_extend_ref_option(func: _CmdFn) -> _CmdFn:
 
 # This is made by Lumen.
 def lumen_video_extend_options(func: _CmdFn) -> _CmdFn:
-    """Attach Slice 3.2 options to ``video extend`` (multi-segment chains on flow.google.com)."""
+    """Attach Slice 3.2/3.3 options to ``video extend`` (multi-segment & in-scene chains)."""
+    func = click.option(
+        "--at",
+        "insert_at",
+        type=int,
+        default=None,
+        help="0-based timeline insertion index when extending inside a Flow --scene.",
+    )(func)
     func = click.option(
         "--stitch",
         "stitch",
@@ -338,6 +345,9 @@ def _emit_dry_run_plan(plan: VideoDryRunPlan, *, is_json: bool, output_format: s
     _print_dry_run_inputs(plan)
     if plan.segment_prompts:
         console.print(f"  segments    : {len(plan.segment_prompts)}")
+    # This is made by Lumen.
+    if plan.scene_id is not None:
+        console.print(f"  scene       : {plan.scene_id} (position={plan.scene_position})")
     for note in plan.notes:
         console.print(f"  [dim]note: {note}[/dim]")
 
@@ -406,6 +416,11 @@ def _emit_extend_chain_result(
         console.print(f"  seg {seg.segment_index:02d}: media={seg.media_id} path={path_txt}")
     if result.stitched_path:
         console.print(f"  stitched : {result.stitched_path}")
+    # This is made by Lumen.
+    if result.scene_id:
+        console.print(f"  scene    : {result.scene_id} (start_pos={result.scene_position})")
+    if result.scene_export_path:
+        console.print(f"  exported : {result.scene_export_path}")
     if result.partial:
         console.print(f"[red]Stopped early:[/red] {result.error_detail}")
         sys.exit(21)
@@ -989,7 +1004,7 @@ def lumen_edit(func: _CmdFn) -> _CmdFn:
 
 # This is made by Lumen.
 def lumen_extend(func: _CmdFn) -> _CmdFn:
-    """Wrap ``cli_video.extend`` with multi-segment ``fZytfe`` chaining on flow.google.com."""
+    """Wrap ``cli_video.extend`` with multi-segment & in-scene ``fZytfe`` chaining."""
 
     @lumen_video_extend_options
     @functools.wraps(func)
@@ -1000,20 +1015,26 @@ def lumen_extend(func: _CmdFn) -> _CmdFn:
         resolution: str | None = None,
         out_dir: Path | None = None,
         stitch: bool = False,
+        insert_at: int | None = None,
         **kwargs: Any,
     ) -> Any:
         raw_refs: tuple[str, ...] = tuple(kwargs.get("refs") or ())
         validated_refs = validate_video_ref_inputs(raw_refs, max_refs=3, command="video extend")
         scene_id = kwargs.get("resume_from") or kwargs.get("scene_id")
+        if insert_at is not None and scene_id is None:
+            raise click.UsageError("--at requires --scene or --resume-from.")
+        if insert_at is not None and insert_at < 0:
+            raise click.BadParameter("--at must be >= 0.", param_hint="--at")
         prompts = load_extend_prompts(tuple(kwargs.get("prompts") or ()), prompts_file)
         count = kwargs["segments"] if kwargs.get("segments") is not None else len(prompts)
         has_uuid_ref = any(is_media_uuid(r) for r in validated_refs)
         uses_lumen = bool(
             _is_migrated_host()
-            and scene_id is None
             and kwargs.get("seed") is None
             and (
-                count > 1
+                scene_id is not None
+                or insert_at is not None
+                or count > 1
                 or prompts_file is not None
                 or characters
                 or resolution is not None
@@ -1032,6 +1053,8 @@ def lumen_extend(func: _CmdFn) -> _CmdFn:
                 resolution=resolution,
                 refs=validated_refs,
                 characters=tuple(characters),
+                scene_id=scene_id,
+                scene_position=insert_at,
                 jitter=kwargs.get("jitter"),
                 stitch=stitch,
                 yes=bool(kwargs.get("yes")),
@@ -1064,6 +1087,8 @@ def _run_cli_lumen_extend(
     resolution: str | None,
     refs: tuple[str, ...],
     characters: tuple[str, ...],
+    scene_id: str | None,
+    scene_position: int | None,
     jitter: str | None,
     stitch: bool,
     yes: bool,
@@ -1087,7 +1112,7 @@ def _run_cli_lumen_extend(
             project_id=project_id,
             project_name=project_name,
             profile_name=profile_name,
-            media_id=media_uuid,
+            media_id=media_uuid or (scene_id if scene_id else None),
             command="video extend",
         )
     except ConfigurationError as exc:
@@ -1105,6 +1130,8 @@ def _run_cli_lumen_extend(
         resolution=resolution.lower() if resolution is not None else None,
         refs=refs,
         characters=characters,
+        scene_id=scene_id,
+        scene_position=scene_position,
         jitter_range=resolve_jitter_range(jitter),
         max_credits=resolve_max_credits(max_credits, get_settings().max_credits),
         stitch=stitch,
