@@ -223,10 +223,21 @@ gflow project create [--name "<title>"] [--profile NAME] [--json]
 gflow project rename <project-id> "<new-title>" [--profile NAME] [--json]
 gflow project rm <project-id> [--yes] [--profile NAME] [--json]       # permanently deletes project on flow.google.com (0 credits; --yes required non-interactively)
 
-# Scenes (Add Clip / compose ordered clips)
-gflow scene create --project <id> <clip-id> [<clip-id> ...] \
-                   [--out-file extended.mp4]               # --out-file = credit-free server-side concat
-gflow scene show <scene-id> --project <id>
+# Scenes (SceneBuilder / Timeline CRUD & export on flow.google.com; 0 credits for CRUD and 720p concat)
+# This is our modification. (This is made by Lumen.)
+gflow scene list --project <id> [--include-trashed] [--profile NAME] [-o table|json|id] [--json]  # lists scenes + ordered clips from Zzl0ze slot[4]/slot[6] (0 credits)
+gflow scene show <scene-id|title> --project <id> [--remote] [--profile NAME] [-o table|json|id] [--json]  # authoritative scene metadata + sorted clips via Zzl0ze + uwAyfb (also accepts --scene ID)
+gflow scene create --project <id> [--title "<name>"] [--aspect 16:9|9:16] [--clip UUID[:START-END]]... [CLIP_REFS...] \
+                   [--out-file extended.mp4] [--force] [--profile NAME] [-o table|json|id] [--json]  # creates empty or pre-populated scene via rqZuUc (+ GoMJte trims; --out-file runs 0-credit GjQLTd/IxdSwd concat)
+gflow scene edit <scene-id|title> --project <id> [--title "<name>"] [--aspect 16:9|9:16] \
+                 [--favorite|--unfavorite] [--add-clip UUID]... [--at INDEX] \
+                 [--split CLIP_SEL:SECONDS] [--trim CLIP_SEL:START:END]... \
+                 [--reorder CLIP_SEL,...] [--rm-clip CLIP_SEL]... \
+                 [--profile NAME] [-o table|json|id] [--json]  # edits scene metadata via BpMsoe and clips via oWTRd/GoMJte (0 credits; flow.google.com exposes no Jump-To transition RPC)
+gflow scene rm <scene-id|title> --project <id> [--trash] [--yes] [--profile NAME] [-o table|json|id] [--json]  # permanently deletes scene via cz8Z4b (or soft-archives with --trash via BpMsoe); --yes required non-interactively
+gflow scene export <scene-id|title> --project <id> [--resolution 720p|1080p|4k] \
+                   [--out-file FILE | --out DIR] [--force] [--max-credits N] [--no-max-credits] \
+                   [--dry-run] [--profile NAME] [-o table|json|id] [--json]  # 720p (default, 0 credits) uses as29s (single untrimmed) or GjQLTd/IxdSwd concat (1..N clips); 1080p (0cr Ultra)/4k (50cr Ultra) upscale single-clip scenes via p0UkFb with live HTrJv quote + fail-closed --max-credits (multi-clip scenes stay 720p because GjQLTd has no resolution parameter)
 
 # Agent instructions (project brief / Memory cards on flow.google.com, credits-free) — --project is REQUIRED
 # This is our modification. (This is made by Lumen.)

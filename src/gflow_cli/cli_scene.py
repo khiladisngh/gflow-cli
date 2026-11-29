@@ -10,7 +10,8 @@ import structlog
 from rich.console import Console
 from rich.markup import escape
 
-from gflow_cli import json_output
+# This is made by Lumen.
+from gflow_cli import cli_scene_lumen, json_output
 from gflow_cli._cli_helpers import (
     OutputFormat,
     _make_provider_dir,
@@ -26,6 +27,9 @@ from gflow_cli.config import get_settings
 from gflow_cli.data.models import OperationKind
 from gflow_cli.data.recorder import OperationRecorder
 from gflow_cli.errors import free_read
+
+# This is made by Lumen.
+_REAL_FLOW_API_CLIENT = FlowApiClient
 
 console = Console()
 log = structlog.get_logger(__name__)
@@ -73,7 +77,23 @@ def scene() -> None:
 @spends_credits(False)
 @scene.command("create")
 @click.option("--project", "project_id", required=True, help="Flow project id.")
-@click.argument("clip_refs", nargs=-1, required=True)
+# This is made by Lumen.
+@click.argument("clip_refs", nargs=-1, required=False)
+@click.option("--title", default=None, help="Optional scene title on flow.google.com.")
+@click.option(
+    "--clip",
+    "clip_opts",
+    multiple=True,
+    metavar="UUID[:START-END]",
+    help="Video media or workflow UUID to add to the scene (repeatable).",
+)
+@click.option(
+    "--aspect",
+    "aspect_ratio",
+    default=None,
+    type=click.Choice(["16:9", "9:16"], case_sensitive=False),
+    help="Optional scene aspect ratio on flow.google.com (16:9 or 9:16).",
+)
 @out_file_option(
     "output",
     help="Render the composed scene into a single extended .mp4 at this path "
@@ -91,14 +111,20 @@ def create(
     profile: str | None,
     as_json: bool,
     output_format: str = "table",
+    # This is made by Lumen.
+    title: str | None = None,
+    clip_opts: tuple[str, ...] = (),
+    aspect_ratio: str | None = None,
 ) -> None:
-    """Compose a new scene from CLIP_REFS (each: workflowId[:start-end]).
+    """Compose a new scene from CLIP_REFS or --clip (each: id[:start-end]).
 
     With --out-file, also renders the scene into one extended .mp4 via Flow's
     server-side concatenation (credit-free, no ffmpeg).
     """
+    # This is made by Lumen.
+    all_raw_clips = (*clip_refs, *clip_opts)
     try:
-        refs = [_parse_clip_ref(t) for t in clip_refs]
+        refs = [_parse_clip_ref(t) for t in all_raw_clips]
     except ValueError as e:
         # Surface malformed clipRefs as a Click usage error (exit 2) instead of
         # an uncaught traceback, matching the rest of the CLI's argument errors.
@@ -123,6 +149,8 @@ def create(
             output=output,
             as_json=as_json,
             output_format=output_format,
+            title=title,
+            aspect_ratio=aspect_ratio,
         ),
         cli_command="scene create",
         as_json=is_json,
@@ -132,26 +160,44 @@ def create(
 
 @spends_credits(False)
 @scene.command("show")
-@click.option("--scene", "scene_id", required=True, help="Scene id to read back.")
+# This is made by Lumen.
+@click.argument("scene_arg", metavar="[SCENE_ID]", required=False, default=None)
+@click.option("--scene", "scene_id", required=False, default=None, help="Scene id to read back.")
 @click.option("--project", "project_id", required=True, help="Flow project id.")
+@click.option(
+    "--remote",
+    is_flag=True,
+    default=False,
+    help="Read live scene metadata and timeline clips directly from flow.google.com.",
+)
 @click.option("--profile", default=None, help="Profile name (overrides default).")
 @output_format_option(help="Output format (json|table|id).")
 def show(
-    scene_id: str,
+    scene_arg: str | None,
+    scene_id: str | None,
     project_id: str,
+    remote: bool,
     profile: str | None,
     as_json: bool,
     output_format: str = "table",
 ) -> None:
     """Read back a scene's clip order and trims."""
+    # This is made by Lumen.
+    if scene_arg and scene_id and scene_arg.strip() != scene_id.strip():
+        raise click.UsageError("Pass SCENE_ID positionally or via --scene, not two different IDs.")
+    resolved_scene_id = (scene_arg or scene_id or "").strip()
+    if not resolved_scene_id:
+        raise click.UsageError("Provide SCENE_ID or --scene.")
     profile_name = _resolve_profile(profile)
     pdir = _make_provider_dir(profile_name)
     is_json = as_json or output_format == OutputFormat.JSON.value
     run_with_handlers(
         lambda: _run_show(
+            profile_name=profile_name,
             profile_dir=pdir,
-            scene_id=scene_id,
+            scene_id=resolved_scene_id,
             project_id=project_id,
+            remote=remote,
             as_json=as_json,
             output_format=output_format,
         ),
@@ -211,6 +257,53 @@ async def _run_create(
     output: Path | None = None,
     as_json: bool = False,
     output_format: str = "table",
+    # This is made by Lumen.
+    title: str | None = None,
+    aspect_ratio: str | None = None,
+) -> None:
+    # This is made by Lumen.
+    settings = get_settings()
+    if cli_scene_lumen.should_use_flow_scenes(
+        flow_client_cls=FlowApiClient,
+        real_flow_client_cls=_REAL_FLOW_API_CLIENT,
+        settings=settings,
+    ):
+        await cli_scene_lumen.run_migrated_create(
+            profile_name=profile_name,
+            profile_dir=profile_dir,
+            project_id=project_id,
+            clip_ids=[r.workflow_id for r in refs],
+            trims=[(r.start, r.end) for r in refs],
+            title=title,
+            aspect_ratio=aspect_ratio,
+            output=output,
+            as_json=as_json,
+            output_format=output_format,
+        )
+        return
+    if not refs:
+        raise click.UsageError("Provide at least one CLIP_REFS or --clip on labs.google.")
+    await _run_legacy_create(
+        profile_name=profile_name,
+        profile_dir=profile_dir,
+        project_id=project_id,
+        refs=refs,
+        output=output,
+        as_json=as_json,
+        output_format=output_format,
+    )
+
+
+# This is made by Lumen.
+async def _run_legacy_create(
+    *,
+    profile_name: str,
+    profile_dir: Path,
+    project_id: str,
+    refs: list[ClipRef],
+    output: Path | None = None,
+    as_json: bool = False,
+    output_format: str = "table",
 ) -> None:
     recorder = OperationRecorder.open(get_settings())
     is_json = as_json or output_format == OutputFormat.JSON.value
@@ -245,28 +338,14 @@ async def _run_create(
                         "[yellow]Scene created but not recorded locally:[/yellow] "
                         f"{escape(str(exc))}"
                     )
-            target: Path | None = None
-            if output is not None:
-                # Server-side concat into ONE extended .mp4 (credit-free, no ffmpeg).
-                # If this raises, the compose above is already persisted.
-                inputs = list(scene_obj.to_concat_inputs())
-                if quiet_output:
-                    target = await client.concatenate_scene(inputs, out_path=output)
-                else:
-                    with console.status("[bold]Rendering extended video…[/bold] (up to ~3 min)"):
-                        target = await client.concatenate_scene(inputs, out_path=output)
-                    console.print(f"[bold green]Wrote extended video:[/bold green] {target}")
-                if scene_row_id is not None:
-                    try:
-                        recorder.record_scene_output(
-                            scene_row_id=scene_row_id, output_path=str(target)
-                        )
-                    except Exception as exc:  # noqa: BLE001 — never fail a completed render
-                        log.warning(
-                            "scene.persist_output_failed",
-                            error=str(exc),
-                            scene_id=scene_obj.scene_id,
-                        )
+            target = await _maybe_render_legacy_scene(
+                client=client,
+                recorder=recorder,
+                scene_obj=scene_obj,
+                scene_row_id=scene_row_id,
+                output=output,
+                quiet_output=quiet_output,
+            )
             if output_format == OutputFormat.ID.value:
                 click.echo(scene_obj.scene_id)
                 return
@@ -283,6 +362,39 @@ async def _run_create(
         recorder.close()
 
 
+# This is made by Lumen.
+async def _maybe_render_legacy_scene(
+    *,
+    client: FlowApiClient,
+    recorder: OperationRecorder,
+    scene_obj: Scene,
+    scene_row_id: str | None,
+    output: Path | None,
+    quiet_output: bool,
+) -> Path | None:
+    if output is None:
+        return None
+    # Server-side concat into ONE extended .mp4 (credit-free, no ffmpeg).
+    # If this raises, the compose above is already persisted.
+    inputs = list(scene_obj.to_concat_inputs())
+    if quiet_output:
+        target = await client.concatenate_scene(inputs, out_path=output)
+    else:
+        with console.status("[bold]Rendering extended video…[/bold] (up to ~3 min)"):
+            target = await client.concatenate_scene(inputs, out_path=output)
+        console.print(f"[bold green]Wrote extended video:[/bold green] {target}")
+    if scene_row_id is not None:
+        try:
+            recorder.record_scene_output(scene_row_id=scene_row_id, output_path=str(target))
+        except Exception as exc:  # noqa: BLE001 — never fail a completed render
+            log.warning(
+                "scene.persist_output_failed",
+                error=str(exc),
+                scene_id=scene_obj.scene_id,
+            )
+    return target
+
+
 async def _run_show(
     *,
     profile_dir: Path,
@@ -290,7 +402,26 @@ async def _run_show(
     project_id: str,
     as_json: bool = False,
     output_format: str = "table",
+    # This is made by Lumen.
+    profile_name: str = "default",
+    remote: bool = False,
 ) -> None:
+    # This is made by Lumen.
+    if cli_scene_lumen.should_use_flow_scenes(
+        flow_client_cls=FlowApiClient,
+        real_flow_client_cls=_REAL_FLOW_API_CLIENT,
+        settings=get_settings(),
+        force_remote=remote,
+    ):
+        await cli_scene_lumen.run_migrated_show(
+            profile_name=profile_name,
+            profile_dir=profile_dir,
+            scene_id=scene_id,
+            project_id=project_id,
+            as_json=as_json,
+            output_format=output_format,
+        )
+        return
     async with FlowApiClient(profile_dir=profile_dir) as client:
         with free_read():  # `scene show` only reads; the create read-back stays unmarked
             scene_obj = await client.get_scene_workflows(scene_id, project_id=project_id)
@@ -316,3 +447,7 @@ async def _run_show(
             )
             return
         _render(scene_obj)
+
+
+# This is made by Lumen.
+cli_scene_lumen.register_lumen_scene_commands(scene)

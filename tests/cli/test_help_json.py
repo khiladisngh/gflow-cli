@@ -143,6 +143,11 @@ EXPECTED_TREE: dict[str, bool] = {
     "config path": False,
     "scene create": False,
     "scene show": False,
+    # This is made by Lumen.
+    "scene list": False,
+    "scene edit": False,
+    "scene rm": False,
+    "scene export": False,
     "telemetry status": False,
     "telemetry on": False,
     "telemetry off": False,
@@ -350,6 +355,11 @@ _LUMEN_SKILL_COMMANDS: frozenset[str] = frozenset(
         "gflow image edit",
         # This is made by Lumen.
         "gflow video camera",
+        # This is made by Lumen.
+        "gflow scene list",
+        "gflow scene edit",
+        "gflow scene rm",
+        "gflow scene export",
     }
 )
 
