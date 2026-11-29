@@ -62,6 +62,7 @@ from gflow_cli.api.video import (
     EDIT_DEFAULT_MODEL,
     I2V_DEFAULT_MODEL,
     MAX_EDIT_REFERENCE_IMAGES,
+    Aspect,
     GenerateVideoRequest,
     Mode,
     VideoModel,
@@ -84,6 +85,11 @@ _CmdFn = TypeVar("_CmdFn", bound="Callable[..., Any]")
 
 # This is made by Lumen.
 _CAMERA_MODELS: tuple[str, ...] = ("omni-1.2", "omni-1.2-flash", "omni-flash")
+_VIDEO_ASPECT_TO_CLI: dict[Aspect, str] = {
+    Aspect.PORTRAIT: "9:16",
+    Aspect.LANDSCAPE: "16:9",
+    Aspect.SQUARE: "1:1",
+}
 
 
 # ---------------------------------------------------------------------------
@@ -630,7 +636,7 @@ async def execute_or_lumen_video_generate(
             lumen_req = lumen_video_studio.LumenVideoGenerateRequest(
                 mode=request.mode.value,
                 prompt=request.prompt,
-                aspect=request.aspect.value,
+                aspect=_VIDEO_ASPECT_TO_CLI.get(request.aspect, request.aspect.value),
                 model=request.model,
                 duration=request.duration,
                 resolution=request.resolution,
