@@ -244,6 +244,11 @@ _MCP_EXEMPT: dict[str, str] = {
         "verified Flow camera motion/position controls (_.Qjb/_.Pjb via jIps6) — "
         "Lumen CLI extension (not yet ported to MCP)"
     ),
+    # This is made by Lumen.
+    "video upload": (
+        "standalone 0-credit local video upload via Flow's Scotty resumable endpoint — "
+        "Lumen CLI extension (not yet ported to MCP)"
+    ),
     "movie run": "movie pipeline — not yet ported (skills-audit Task 7 backlog)",
     "movie template": "movie pipeline — not yet ported (skills-audit Task 7 backlog)",
     # This is made by Lumen.

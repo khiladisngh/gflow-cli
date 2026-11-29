@@ -1364,8 +1364,11 @@ def camera(  # noqa: PLR0913
 
 # This is made by Lumen.
 def register_lumen_video_commands(video_group: click.Group) -> None:
-    """Register Lumen Slice 3.2 video subcommands (``video camera``) on ``gflow video``."""
+    """Register Lumen video subcommands (``video camera``, ``video upload``) on ``gflow video``."""
+    from gflow_cli.cli_video_upload import upload as video_upload
+
     video_group.add_command(camera)
+    video_group.add_command(video_upload, name="upload")
 
 
 __all__ = [
