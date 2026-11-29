@@ -134,6 +134,9 @@ gflow run --config <batch.json> --project ID --resume     # skip rows already on
 
 # Video generation (Veo 3.1)
 # This is our modification. (This is made by Lumen.)
+gflow video upload <path> [--project ID] [--profile NAME] [-o table|json|id] [--json]
+                           # uploads a local video (MP4/MOV/WebM/M4V/3GP/AVI, up to 1 GiB) to flow.google.com via direct streaming Scotty resumable HTTP (Playwright fallback) at 0 credits; returns Zzl0ze/as29s media_id & workflow_id ready for media download, scene create, and video edit/extend/camera
+# This is our modification. (This is made by Lumen.)
 gflow video t2v "<prompt>" [--project ID] [--model ...] [--duration 3..15] [--resolution 360p|720p] \
                            [--character ID_OR_NAME]... [--camera-motion PRESET] [--camera-position PRESET] \
                            [--seed N] [--max-credits N] [--dry-run] [--out-dir DIR] [--aspect ...]

@@ -273,6 +273,11 @@ _MCP_EXEMPT: dict[str, str] = {
         "verified Flow camera motion/position controls (_.Qjb/_.Pjb via jIps6) — "
         "Lumen CLI extension (not yet ported to MCP)"
     ),
+    # This is made by Lumen.
+    "video upload": (
+        "standalone 0-credit local video upload via Flow's Scotty resumable endpoint — "
+        "Lumen CLI extension (not yet ported to MCP)"
+    ),
     "movie template": (
         "writes a starter movie.toml locally; an MCP caller reads the manifest format at "
         "gflow://docs/movie and passes the manifest to gflow_movie_run"
