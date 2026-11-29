@@ -149,6 +149,33 @@ def lumen_video_edit_options(func: _CmdFn) -> _CmdFn:
 
 
 # This is made by Lumen.
+def lumen_r2v_ref_option(func: _CmdFn) -> _CmdFn:
+    """Attach Lumen's local-or-UUID ``--ref`` option to ``video r2v``."""
+    return click.option(
+        "--ref",
+        "refs",
+        multiple=True,
+        required=False,
+        type=str,
+        help=(
+            "Reference image (local path or UUID; repeat). Caps: omni-1.2=10, omni-flash=7, veo=3."
+        ),
+    )(func)
+
+
+# This is made by Lumen.
+def lumen_extend_ref_option(func: _CmdFn) -> _CmdFn:
+    """Attach Lumen's local-or-UUID ``--ref`` option to ``video extend``."""
+    return click.option(
+        "--ref",
+        "refs",
+        multiple=True,
+        type=str,
+        help="Reference image (local path or Flow UUID; repeatable, up to 3 on flow.google.com).",
+    )(func)
+
+
+# This is made by Lumen.
 def lumen_video_extend_options(func: _CmdFn) -> _CmdFn:
     """Attach Slice 3.2 options to ``video extend`` (multi-segment chains on flow.google.com)."""
     func = click.option(
