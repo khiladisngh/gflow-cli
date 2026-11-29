@@ -61,9 +61,14 @@ from gflow_cli.api.transports._lumen_video_wire import (
     select_video_usage_and_quote,
 )
 from gflow_cli.api.transports.batchexecute import GenerationRecord
-from gflow_cli.api.video import VideoModel, VideoResult
+from gflow_cli.api.video import Aspect, GenerateVideoRequest, Mode, VideoModel, VideoResult
 from gflow_cli.cli import main
-from gflow_cli.cli_video_lumen import load_extend_prompts, validate_video_ref_inputs
+from gflow_cli.cli_video_lumen import (
+    _emit_direct_video_result,
+    execute_or_lumen_video_generate,
+    load_extend_prompts,
+    validate_video_ref_inputs,
+)
 from gflow_cli.config import Settings
 from gflow_cli.errors import ConfigurationError, CreditCapExceededError, FlowApiError
 
@@ -810,6 +815,8 @@ async def test_run_lumen_video_generate_dry_run_credit_cap_and_live_submit(
         token_source=_StubTokenSource(),
     )
     assert isinstance(res, VideoResult)
+    assert res.status.media_id == _SEG1_MEDIA
+    assert res.workflow_id == _SEG1_WF
     assert res.local_path is not None and res.local_path.is_file()
     assert len(submitted_calls) == 1
     assert submitted_calls[0][0] == START_FRAME_RPC
@@ -891,6 +898,8 @@ async def test_run_lumen_video_edit_and_camera_mocked_execution(
         token_source=_StubTokenSource(),
     )
     assert isinstance(edit_res, VideoResult)
+    assert edit_res.status.media_id == _SEG1_MEDIA
+    assert edit_res.workflow_id == _SEG1_WF
     assert submitted[0][0] == EDIT_VIDEO_RPC
     e_item = cast("list[list[Any]]", submitted[0][1][0])[0]
     assert e_item[0][0] is None and e_item[0][1] == _VID_MEDIA
@@ -920,6 +929,7 @@ async def test_run_lumen_video_edit_and_camera_mocked_execution(
     assert cam_res.motion is not None and cam_res.motion.cli_name == "orbit-left"
     assert cam_res.position is not None and cam_res.position.cli_name == "high"
     assert cam_res.media_id == _SEG1_MEDIA
+    assert cam_res.workflow_id == _SEG1_WF
     assert "storage.googleapis.com" not in json.dumps(cam_res.to_dict())
 
     # Camera credit cap refusal before submit
@@ -1281,6 +1291,122 @@ def test_cli_t2v_seed_pre_submit_refusal_json(
     err = json.loads(res.stdout)["error"]
     assert err["charged"] == "no"
     assert "YhhmEf" in err["detail"]
+
+
+# This is made by Lumen.
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("aspect_enum", "expected_aspect_slot"),
+    [
+        (Aspect.PORTRAIT, 1),
+        (Aspect.LANDSCAPE, 2),
+    ],
+)
+async def test_execute_or_lumen_video_generate_maps_aspect_enum_and_aligns_ids(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    aspect_enum: Aspect,
+    expected_aspect_slot: int,
+) -> None:
+    usages = parse_htrjv_video_usages(_sample_htrjv())
+    submitted: list[tuple[str, list[object]]] = []
+
+    async def _fake_catalog(*_a: Any, **_kw: Any) -> tuple[int, int | None, str, Any]:
+        return 3, 50, "macaron_cookie", usages
+
+    async def _fake_resolve_img(_profile_dir: Any, _pid: str, target_id: str, **_kw: Any) -> Any:
+        return type(
+            "Img",
+            (),
+            {"media_id": target_id, "display_name": "frame", "width": 720, "height": 1280},
+        )()
+
+    async def _fake_submit(
+        _ctx: Any,
+        *,
+        rpc_id: str,
+        payload: list[object],
+        out_dir: Path,
+        output_file: Path | None,
+        **_kw: Any,
+    ) -> tuple[GenerationRecord, Path]:
+        submitted.append((rpc_id, payload))
+        saved = output_file or (out_dir / f"{_SEG1_MEDIA}.mp4")
+        saved.parent.mkdir(parents=True, exist_ok=True)
+        saved.write_bytes(_MP4_BYTES)
+        return _done_record(_SEG1_MEDIA, _SEG1_WF), saved
+
+    monkeypatch.setattr("gflow_cli.cli_video_lumen._is_migrated_host", lambda: True)
+    monkeypatch.setattr(lumen_video_studio, "supports_lumen_video_direct", lambda _c: True)
+    monkeypatch.setattr(lumen_video_studio, "fetch_live_catalog_and_entitlements", _fake_catalog)
+    monkeypatch.setattr(lumen_image_edit, "resolve_remote_image_target", _fake_resolve_img)
+    monkeypatch.setattr(lumen_video_studio, "_submit_poll_download_video", _fake_submit)
+
+    req = GenerateVideoRequest(
+        mode=Mode.I2V,
+        prompt="gentle pan between frames",
+        aspect=aspect_enum,
+        model=VideoModel.OMNI_1_2_FLASH,
+        duration=8,
+        resolution="720p",
+        start_image_ref_id=_IMG_MEDIA_A,
+        end_image_ref_id=_IMG_MEDIA_B,
+        max_credits=50,
+    )
+    res = await execute_or_lumen_video_generate(
+        _DummyDirectClient(),
+        profile_dir=tmp_path,
+        project_id=_PID,
+        request=req,
+        out_dir=tmp_path,
+        on_started=None,
+        resolver_kw={},
+    )
+    assert isinstance(res, VideoResult)
+    assert res.status.media_id == _SEG1_MEDIA
+    assert res.workflow_id == _SEG1_WF
+    assert res.flow_operation_id == _SEG1_MEDIA
+    assert len(submitted) == 1
+    assert submitted[0][0] == START_END_FRAMES_RPC
+    item = cast("list[list[Any]]", submitted[0][1][0])[0]
+    assert item[2] == expected_aspect_slot
+
+
+# This is made by Lumen.
+def test_emit_direct_video_result_matches_zzl0ze_media_and_workflow_ids(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from rich.console import Console
+
+    saved = tmp_path / f"{_SEG1_MEDIA}.mp4"
+    res = lumen_video_studio._video_result_from_record(
+        _done_record(_SEG1_MEDIA, _SEG1_WF),
+        local_path=saved,
+        project_id=_PID,
+    )
+    assert res.status.media_id == _SEG1_MEDIA
+    assert res.workflow_id == _SEG1_WF
+
+    _emit_direct_video_result(
+        "video r2v", res, prompt="pan shot", is_json=True, output_format="json"
+    )
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["status"] == "ok"
+    assert payload["media_id"] == _SEG1_MEDIA
+    assert payload["workflow_id"] == _SEG1_WF
+
+    monkeypatch.setattr("gflow_cli.cli_video_lumen.console", Console(force_terminal=False))
+    _emit_direct_video_result(
+        "video r2v", res, prompt="pan shot", is_json=False, output_format="id"
+    )
+    assert capsys.readouterr().out.strip() == _SEG1_MEDIA
+
+    _emit_direct_video_result(
+        "video r2v", res, prompt="pan shot", is_json=False, output_format="table"
+    )
+    table_out = capsys.readouterr().out
+    assert f"media_id   : {_SEG1_MEDIA}" in table_out
+    assert f"workflow   : {_SEG1_WF}" in table_out
 
 
 # This is made by Lumen.

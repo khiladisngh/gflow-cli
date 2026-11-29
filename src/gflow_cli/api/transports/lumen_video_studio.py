@@ -714,10 +714,10 @@ async def _submit_poll_download_video(
         if on_started is not None:
             maybe = on_started(
                 VideoStarted(
-                    media_id=submitted.media_id,
+                    media_id=submitted.workflow_id,
                     project_id=ctx.project_id,
                     flow_operation_id=submitted.workflow_id,
-                    workflow_id=submitted.workflow_id,
+                    workflow_id=submitted.media_id,
                 )
             )
             if asyncio.iscoroutine(maybe):
@@ -744,7 +744,9 @@ async def _submit_poll_download_video(
         local_path: Path | None = None
         if download and record.is_done:
             mp4_bytes = await _fetch_verified_mp4(client, _read, record)
-            local_path = await _write_video_file(mp4_bytes, out_dir, output_file, record.media_id)
+            local_path = await _write_video_file(
+                mp4_bytes, out_dir, output_file, record.workflow_id
+            )
     return record, local_path
 
 
@@ -799,13 +801,13 @@ async def _fetch_verified_mp4(
         raise WireFormatError(
             detail=f"as29s named no original mp4 for {record.workflow_id}",
             route="batchexecute:as29s",
-            remediation_hint=recoverable_clip_hint(record.media_id),
+            remediation_hint=recoverable_clip_hint(record.workflow_id),
         )
     if not _is_allowed_download_host(url):
         raise MediaDownloadError(
             detail="as29s video URL host is outside Google's media allowlist",
             route="batchexecute:as29s",
-            remediation_hint=recoverable_clip_hint(record.media_id),
+            remediation_hint=recoverable_clip_hint(record.workflow_id),
         )
     reply = await client.get(url, timeout=_DOWNLOAD_TIMEOUT_S)
     if reply.status_code != 200:
@@ -813,10 +815,10 @@ async def _fetch_verified_mp4(
             detail=f"video CDN download returned HTTP {reply.status_code}",
             status=reply.status_code,
             route="batchexecute:as29s",
-            remediation_hint=recoverable_clip_hint(record.media_id),
+            remediation_hint=recoverable_clip_hint(record.workflow_id),
         )
     data = reply.content
-    _verify(data, expected=record.size_bytes, media_id=record.media_id)
+    _verify(data, expected=record.size_bytes, media_id=record.workflow_id)
     return data
 
 
@@ -850,9 +852,11 @@ async def _ensure_project(
 def _video_result_from_record(
     record: GenerationRecord, *, local_path: Path | None, project_id: str
 ) -> VideoResult:
+    # batchexecute GenerationRecord puts rec[0] (Zzl0ze media_id) in .workflow_id
+    # and rec[2] (Zzl0ze workflow_id) in .media_id; align with Zzl0ze / media list.
     return VideoResult(
         status=VideoStatus(
-            media_id=record.media_id,
+            media_id=record.workflow_id,
             status=(
                 "MEDIA_GENERATION_STATUS_SUCCESSFUL"
                 if record.is_done
@@ -863,7 +867,7 @@ def _video_result_from_record(
         local_path=local_path,
         project_id=project_id,
         flow_operation_id=record.workflow_id,
-        workflow_id=record.workflow_id,
+        workflow_id=record.media_id,
         transport="direct_http",
     )
 
@@ -1944,8 +1948,8 @@ async def run_lumen_video_camera(
         project_id=outcome.project_id or project_id or "",
         source_media_id=live_source.media_id,
         source_workflow_id=live_source.workflow_id,
-        media_id=outcome.workflow_id or outcome.status.media_id,
-        workflow_id=outcome.status.media_id,
+        media_id=outcome.status.media_id,
+        workflow_id=outcome.workflow_id or outcome.status.media_id,
         wire_key=quote.wire_key,
         rpc_id=quote.rpc_id,
         aspect=quote.aspect,
