@@ -44,7 +44,12 @@ from gflow_cli.api.submit_policy import (
     classify_reply,
     not_sent,
 )
-from gflow_cli.api.transports import lumen_image_edit, lumen_media, lumen_quotas
+from gflow_cli.api.transports import (
+    lumen_image_edit,
+    lumen_media,
+    lumen_quotas,
+    lumen_scene_extend,
+)
 from gflow_cli.api.transports._common import recoverable_clip_hint
 from gflow_cli.api.transports._lumen_video_wire import (
     CAMERA_WIRE_STATUS,
@@ -686,6 +691,7 @@ async def _submit_poll_download_video(
     on_started: VideoStartedCallback | None = None,
     poll_timeout_s: float = _POLL_TIMEOUT_S,
     poll_interval_s: float = _POLL_INTERVAL_S,
+    source_path: str | None = None,
 ) -> tuple[GenerationRecord, Path | None]:
     """Mint, send ONE billed video RPC, poll ``jwpduf``, and download verified MP4 via ``as29s``."""
     assert ctx.project_id is not None and ctx.page is not None and ctx.tokens is not None
@@ -694,7 +700,7 @@ async def _submit_poll_download_video(
         shell = await _shell(client, ctx.page, ctx.profile_dir)
         token = await attempt.mint()
         body = encode_video_rpc_body(rpc_id, _inject_recaptcha_token(payload, token), shell.at)
-        source = f"/project/{ctx.project_id}"
+        source = source_path or f"/project/{ctx.project_id}"
         headers = await _session_headers(ctx.page, ctx.profile_dir)
         response = await attempt.send(client, _post_request(rpc_id, source, shell, headers, body))
         submitted = _parse_submit_record(rpc_id, response.text)
@@ -1485,7 +1491,7 @@ async def _run_lumen_video_edit_detailed(
 # This is made by Lumen.
 @dataclass(frozen=True)
 class LumenVideoExtendChainRequest:
-    """Request for 1..30 chained ``fZytfe`` extend segments on ``flow.google.com``."""
+    """Request for 1..30 chained ``fZytfe`` extend segments (standalone or inside a Flow scene)."""
 
     source: str
     prompts: tuple[str, ...]
@@ -1495,6 +1501,8 @@ class LumenVideoExtendChainRequest:
     resolution: str | None = None
     refs: tuple[str, ...] = ()
     characters: tuple[str, ...] = ()
+    scene_id: str | None = None
+    scene_position: int | None = None
     seed: int | None = None
     jitter_range: tuple[float, float] = (0.0, 0.0)
     max_credits: int | None = None
@@ -1552,9 +1560,28 @@ async def run_lumen_video_extend_chain(
     resolved_chars = await _resolve_characters_and_mentions(
         read_ctx, " ".join(seg_prompts), req.characters
     )
-    is_remote_src = is_media_uuid(req.source.strip())
+    # This is made by Lumen.
+    scene_target = (
+        await lumen_scene_extend.resolve_scene_extend_target(
+            profile_dir,
+            project_id=project_id,
+            scene_ref=req.scene_id,
+            source=req.source,
+            insert_at=req.scene_position,
+            settings=cfg,
+            active_client=active_client,
+        )
+        if req.scene_id is not None
+        else None
+    )
+    resolved_scene_id = scene_target.scene.scene_id if scene_target else None
+    resolved_scene_pos = scene_target.insert_position if scene_target else None
+    effective_source = scene_target.effective_source if scene_target else req.source
+    is_remote_src = is_media_uuid(effective_source.strip())
     source_video = (
-        await _resolve_source_video(req.source, read_ctx, dry_run=req.dry_run or not is_remote_src)
+        await _resolve_source_video(
+            effective_source, read_ctx, dry_run=req.dry_run or not is_remote_src
+        )
         if (is_remote_src or req.dry_run)
         else None
     )
@@ -1562,7 +1589,11 @@ async def run_lumen_video_extend_chain(
         usages,
         operation="extend",
         model=VideoModel.OMNI_1_2_FLASH,
-        aspect=req.aspect or (source_video.aspect if source_video else "16:9"),
+        aspect=(
+            req.aspect
+            or (scene_target.scene.aspect_ratio if scene_target else None)
+            or (source_video.aspect if source_video else "16:9")
+        ),
         resolution=req.resolution,
         duration_s=req.duration,
         service_tier=tier,
@@ -1570,6 +1601,14 @@ async def run_lumen_video_extend_chain(
         quantity=len(seg_prompts),
         has_entities=bool(resolved_chars),
         default_family=default_family,
+    )
+    usage_is_in_place = any(u.key == quote.wire_key and u.is_extend_in_place for u in usages)
+    in_place_extend = resolved_scene_id is None and usage_is_in_place
+    replace_in_scene = (
+        resolved_scene_id is not None and usage_is_in_place and req.scene_position is None
+    )
+    replace_scene_source_wf = (
+        scene_target.source_scene_workflow_id if (scene_target and replace_in_scene) else None
     )
 
     if req.dry_run:
@@ -1580,37 +1619,17 @@ async def run_lumen_video_extend_chain(
                 for r in req.refs
             ]
         )
-        preview_payload = build_video_extend_payload(
-            source_media_id=source_video.media_id,
-            prompt=seg_prompts[0],
-            wire_key=quote.wire_key,
-            aspect_slot=quote.aspect_slot,
-            resolution_code=quote.resolution_code,
-            references=dry_refs,
-            characters=resolved_chars,
-            project_id=project_id or "<new-project>",
-            recaptcha_token=_DRY_RUN_PLACEHOLDER,
-            batch_id=str(uuid.uuid4()).upper(),
-            request_id=str(uuid.uuid4()).upper(),
-            workflow_id=source_video.workflow_id,
-        )
-        return VideoDryRunPlan(
-            operation="extend",
+        return lumen_scene_extend.build_extend_dry_run_plan(
             project_id=project_id,
-            prompt=seg_prompts[0],
+            source_video=source_video,
+            seg_prompts=seg_prompts,
             quote=quote,
             max_credits=req.max_credits,
-            within_credit_cap=req.max_credits is None or quote.total_credits <= req.max_credits,
-            sufficient_balance=None if balance is None else balance >= quote.total_credits,
-            source_video=source_video,
-            references=dry_refs,
-            characters=resolved_chars,
-            segment_prompts=seg_prompts,
-            wire_preview=sanitize_wire_preview(EXTEND_VIDEO_RPC, preview_payload),
-            notes=(
-                f"Cumulative quote covers all {len(seg_prompts)} chained segment(s) "
-                f"({quote.unit_credits} credits/segment = {quote.total_credits} credits total).",
-            ),
+            balance=balance,
+            dry_refs=dry_refs,
+            resolved_chars=resolved_chars,
+            scene_id=resolved_scene_id,
+            scene_position=resolved_scene_pos,
         )
 
     enforce_video_credit_budget(quote, max_credits=req.max_credits)
@@ -1635,7 +1654,7 @@ async def run_lumen_video_extend_chain(
                 http_transport=http_transport,
             )
             live_source = source_video or await _resolve_source_video(
-                req.source, run_ctx, dry_run=False
+                effective_source, run_ctx, dry_run=False
             )
             live_refs = tuple(
                 [
@@ -1656,6 +1675,11 @@ async def run_lumen_video_extend_chain(
                 output_file=output_file,
                 jitter_range=req.jitter_range,
                 stitch=req.stitch,
+                in_place=in_place_extend,
+                scene_id=resolved_scene_id,
+                scene_position=resolved_scene_pos,
+                replace_in_scene=replace_in_scene,
+                replace_source_wf=replace_scene_source_wf,
                 on_started=on_started,
             )
         finally:
@@ -1664,23 +1688,6 @@ async def run_lumen_video_extend_chain(
     finally:
         if owns_client:
             await client.__aexit__(None, None, None)
-
-
-def _segment_output_path(
-    *,
-    out_dir: Path,
-    output_file: Path | None,
-    source_stem: str,
-    segment_index: int,
-    total_segments: int,
-) -> Path:
-    if total_segments == 1 and output_file is not None:
-        return output_file
-    if output_file is not None:
-        return output_file.with_name(
-            f"{output_file.stem}_seg{segment_index:02d}{output_file.suffix or '.mp4'}"
-        )
-    return out_dir / f"{source_stem}_seg{segment_index:02d}.mp4"
 
 
 async def _execute_extend_segments(
@@ -1695,27 +1702,36 @@ async def _execute_extend_segments(
     output_file: Path | None,
     jitter_range: tuple[float, float],
     stitch: bool,
+    in_place: bool,
+    scene_id: str | None,
+    scene_position: int | None,
+    replace_in_scene: bool = False,
+    replace_source_wf: str | None = None,
     on_started: VideoStartedCallback | None,
 ) -> ExtendChainStudioResult:
     assert ctx.project_id is not None
     current_media_id = live_source.media_id
     current_workflow_id = live_source.workflow_id
+    next_scene_pos = scene_position
+    pending_replace_wf = replace_source_wf if replace_in_scene else None
     completed: list[ExtendSegmentItem] = []
     partial_error: str | None = None
     total_segments = len(seg_prompts)
     stem = live_source.media_id[:12]
+    src_path = f"/project/{ctx.project_id}/scene/{scene_id}" if scene_id is not None else None
 
     for idx, seg_prompt in enumerate(seg_prompts, start=1):
         if idx > 1 and jitter_range[1] > 0:
             pause = random.uniform(max(0.0, jitter_range[0]), jitter_range[1])  # noqa: S311
             if pause > 0:
                 await asyncio.sleep(pause)
-        seg_out = _segment_output_path(
+        seg_out = lumen_scene_extend.segment_output_path(
             out_dir=out_dir,
             output_file=output_file,
             source_stem=stem,
             segment_index=idx,
             total_segments=total_segments,
+            for_scene=scene_id is not None,
         )
         payload = build_video_extend_payload(
             source_media_id=current_media_id,
@@ -1729,7 +1745,10 @@ async def _execute_extend_segments(
             recaptcha_token=_DRY_RUN_PLACEHOLDER,
             batch_id=str(uuid.uuid4()).upper(),
             request_id=str(uuid.uuid4()).upper(),
-            workflow_id=current_workflow_id,
+            placeholder_id=str(uuid.uuid4()).upper() if scene_id is not None else None,
+            workflow_id=None if scene_id is not None else current_workflow_id,
+            scene_id=scene_id,
+            scene_position=next_scene_pos,
         )
         try:
             record, local_path = await _submit_poll_download_video(
@@ -1741,6 +1760,7 @@ async def _execute_extend_segments(
                 output_file=seg_out,
                 download=True,
                 on_started=on_started,
+                source_path=src_path,
             )
             if not record.is_done:
                 raise NetworkError(
@@ -1763,6 +1783,26 @@ async def _execute_extend_segments(
 
         next_media_id = record.workflow_id
         next_workflow_id = record.media_id or current_workflow_id
+        if scene_id is not None and next_scene_pos is not None:
+            updated_scene = await lumen_scene_extend.ensure_segment_in_scene(
+                ctx.profile_dir,
+                project_id=ctx.project_id,
+                scene_id=scene_id,
+                new_media_id=next_media_id,
+                new_workflow_id=next_workflow_id,
+                position=next_scene_pos,
+                replace_source_workflow_id=pending_replace_wf,
+                settings=ctx.settings,
+                active_client=ctx.active_client,
+            )
+            next_scene_pos = lumen_scene_extend.next_scene_insert_position(
+                updated_scene,
+                new_media_id=next_media_id,
+                new_workflow_id=next_workflow_id,
+                fallback=next_scene_pos + 1,
+            )
+            if replace_in_scene:
+                pending_replace_wf = next_workflow_id
         completed.append(
             ExtendSegmentItem(
                 segment_index=idx,
@@ -1778,8 +1818,23 @@ async def _execute_extend_segments(
         current_media_id = next_media_id
         current_workflow_id = next_workflow_id
 
-    stitched_path = _maybe_stitch_segments(
-        completed, stitch=stitch, out_dir=out_dir, output_file=output_file, stem=stem
+    stitched_path = lumen_scene_extend.stitch_or_copy_extend_segments(
+        completed,
+        stitch=stitch,
+        in_place=in_place,
+        out_dir=out_dir,
+        output_file=output_file,
+        stem=stem,
+        assemble_fn=assemble_videos,
+    )
+    scene_export_path = await lumen_scene_extend.export_extended_scene_if_requested(
+        ctx.profile_dir,
+        project_id=ctx.project_id,
+        scene_id=scene_id,
+        output_file=output_file,
+        stitch=stitch,
+        settings=ctx.settings,
+        active_client=ctx.active_client,
     )
     last = completed[-1]
     return ExtendChainStudioResult(
@@ -1797,31 +1852,13 @@ async def _execute_extend_segments(
         final_workflow_id=last.workflow_id,
         final_path=last.local_path,
         stitched_path=stitched_path,
+        scene_id=scene_id,
+        scene_position=scene_position,
+        scene_export_path=scene_export_path,
+        in_place=in_place,
         partial=partial_error is not None,
         error_detail=partial_error,
     )
-
-
-def _maybe_stitch_segments(
-    completed: Sequence[ExtendSegmentItem],
-    *,
-    stitch: bool,
-    out_dir: Path,
-    output_file: Path | None,
-    stem: str,
-) -> str | None:
-    if not stitch or len(completed) <= 1:
-        return None
-    seg_paths = [Path(s.local_path) for s in completed if s.local_path]
-    if len(seg_paths) != len(completed):
-        return None
-    target = (
-        output_file
-        if output_file is not None
-        else out_dir / f"{stem}_stitched_{len(completed)}seg.mp4"
-    )
-    assemble_videos(seg_paths, target)
-    return str(target)
 
 
 # ---------------------------------------------------------------------------

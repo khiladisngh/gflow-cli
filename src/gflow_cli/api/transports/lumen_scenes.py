@@ -425,11 +425,22 @@ async def _load_scene_authoritative(
 
 
 # This is made by Lumen.
+def _resolve_collection_id_from_zzl(
+    project_id: str, collection_ref: str, zzl0ze_payload: object
+) -> str:
+    cols = lumen_collections.parse_project_collections(project_id, zzl0ze_payload)
+    return lumen_collections.resolve_collection_ref(
+        cols, collection_ref, project_id=project_id
+    ).collection_id
+
+
+# This is made by Lumen.
 async def list_remote_scenes(
     profile_dir: Path,
     project_id: str,
     *,
     include_archived: bool = False,
+    collection_ref: str | None = None,
     settings: Settings | None = None,
     active_client: FlowApiClient | None = None,
 ) -> list[RemoteScene]:
@@ -443,7 +454,11 @@ async def list_remote_scenes(
             source_path,
             f"Project {project_id!r}",
         )
-        return parse_project_scenes(project_id, raw, include_archived=include_archived)
+        scenes = parse_project_scenes(project_id, raw, include_archived=include_archived)
+        if collection_ref is not None:
+            target_cid = _resolve_collection_id_from_zzl(project_id, collection_ref, raw)
+            scenes = [sc for sc in scenes if sc.parent_collection_id == target_cid]
+        return scenes
 
     return await _run_with_fallback(
         profile_dir,
@@ -500,20 +515,26 @@ async def create_remote_scene(
 
     async def _exec(caller: _RpcCaller) -> RemoteScene:
         wf_ids: list[str] = []
-        if clip_ids:
+        resolved_col_id: str | None = None
+        zzl: Any = None
+        # This is made by Lumen.
+        if clip_ids or collection_id is not None:
             zzl = await caller(
                 PROJECT_READ_RPC,
                 lumen_media.build_project_read_payload(project_id),
                 source_path,
                 f"Project {project_id!r}",
             )
+        if clip_ids:
             wf_ids = await _resolve_clip_workflow_ids(caller, clip_ids, project_id, zzl)
+        if collection_id is not None:
+            resolved_col_id = _resolve_collection_id_from_zzl(project_id, collection_id, zzl)
         payload = build_create_scene_payload(
             project_id,
             workflow_ids=wf_ids,
             title=title,
             aspect_ratio=aspect_ratio,
-            collection_id=collection_id,
+            collection_id=resolved_col_id,
         )
         raw_created = await caller(
             CREATE_SCENE_RPC, payload, source_path, f"Project {project_id!r}"
@@ -589,6 +610,9 @@ class SceneEditRequest:
     reorder: tuple[str, ...] | None = None
     trims: tuple[tuple[str, float, float], ...] = ()
     split_spec: tuple[str, float] | None = None
+    # This is made by Lumen.
+    collection_ref: str | None = None
+    remove_from_collection: bool = False
 
     def has_changes(self) -> bool:
         """True when at least one mutation field is set."""
@@ -601,6 +625,8 @@ class SceneEditRequest:
             or self.reorder is not None
             or self.trims
             or self.split_spec is not None
+            or self.collection_ref is not None
+            or self.remove_from_collection
         )
 
 
@@ -618,10 +644,14 @@ async def edit_remote_scene(
     if not edit.has_changes():
         msg = "No scene edit options provided."
         raise ConfigurationError(msg)
+    if edit.collection_ref is not None and edit.remove_from_collection:
+        msg = "Pass either --collection or --remove-from-collection, not both."
+        raise ConfigurationError(msg)
 
     async def _exec(caller: _RpcCaller) -> RemoteScene:
         scene, zzl = await _load_scene_for_edit(caller, scene_ref, project_id)
         scene = await _apply_metadata_edits(caller, scene, project_id, edit)
+        scene = await _apply_collection_edit(caller, scene, project_id, edit, zzl)
         scene = await _apply_add_clips(caller, scene, project_id, edit, zzl)
         scene = await _apply_split_clip(caller, scene, project_id, edit.split_spec)
         return await _apply_timeline_clip_edits(caller, scene, project_id, edit)
@@ -696,6 +726,33 @@ async def _apply_metadata_edits(
         )
         current = replace(patched, clips=current.clips)
     return current
+
+
+# This is made by Lumen.
+async def _apply_collection_edit(
+    caller: _RpcCaller,
+    scene: RemoteScene,
+    project_id: str,
+    edit: SceneEditRequest,
+    zzl: Any,
+) -> RemoteScene:
+    if edit.collection_ref is None and not edit.remove_from_collection:
+        return scene
+    target_cid: str | None = (
+        None
+        if edit.remove_from_collection
+        else _resolve_collection_id_from_zzl(project_id, edit.collection_ref or "", zzl)
+    )
+    raw = await caller(
+        lumen_collections.MOVE_COLLECTION_ITEMS_RPC,
+        lumen_collections.build_move_items_payload(
+            project_id, target_cid, scene_ids=[scene.scene_id]
+        ),
+        f"/project/{project_id}",
+        f"Scene {scene.scene_id!r}",
+    )
+    lumen_collections.parse_move_items_response(raw, expected_collection_id=target_cid)
+    return replace(scene, parent_collection_id=target_cid)
 
 
 async def _apply_add_clips(
@@ -820,26 +877,53 @@ async def copy_remote_scene(
     project_id: str,
     *,
     target_project_id: str | None = None,
+    target_collection_ref: str | None = None,
+    new_title: str | None = None,
     settings: Settings | None = None,
     active_client: FlowApiClient | None = None,
 ) -> RemoteScene:
-    """Duplicate a scene via ``OSd63c`` (0 credits)."""
+    """Duplicate a scene via ``OSd63c`` (0 credits), optionally into a collection / new title."""
     source_path = f"/project/{project_id}"
 
     async def _exec(caller: _RpcCaller) -> RemoteScene:
-        existing, _ = await _load_scene_authoritative(
+        existing, zzl = await _load_scene_authoritative(
             caller, scene_ref, project_id, include_archived=True
         )
         dest_pid = target_project_id or project_id
+        target_cid: str | None = None
+        if target_collection_ref is not None:
+            dest_zzl = zzl
+            if dest_pid != project_id:
+                dest_zzl = await caller(
+                    PROJECT_READ_RPC,
+                    lumen_media.build_project_read_payload(dest_pid),
+                    f"/project/{dest_pid}",
+                    f"Project {dest_pid!r}",
+                )
+            target_cid = _resolve_collection_id_from_zzl(dest_pid, target_collection_ref, dest_zzl)
         raw = await caller(
             COPY_SCENE_RPC,
-            build_copy_scene_payload(project_id, existing.scene_id, target_project_id=dest_pid),
+            build_copy_scene_payload(
+                project_id,
+                existing.scene_id,
+                target_project_id=dest_pid,
+                target_collection_id=target_cid,
+            ),
             source_path,
             f"Scene {existing.scene_id!r}",
         )
         copied = parse_create_scene_response(raw, project_id=dest_pid)
-        if not copied.clips:
-            return copied
+        if new_title is not None:
+            raw_rename = await caller(
+                UPDATE_SCENE_RPC,
+                build_update_scene_title_payload(dest_pid, copied.scene_id, new_title),
+                f"/project/{dest_pid}",
+                f"Scene {copied.scene_id!r}",
+            )
+            renamed = parse_update_scene_response(
+                raw_rename, expected_scene_id=copied.scene_id, project_id=dest_pid
+            )
+            copied = replace(copied, title=renamed.title, updated_at=renamed.updated_at)
         raw_uw = await caller(
             GET_SCENE_WORKFLOWS_RPC,
             build_get_scene_workflows_payload(copied.scene_id, dest_pid),
@@ -849,7 +933,9 @@ async def copy_remote_scene(
         clips = parse_get_scene_workflows_response(
             raw_uw, scene_id=copied.scene_id, project_id=dest_pid
         )
-        return replace(copied, clips=clips)
+        return replace(
+            copied, clips=clips, parent_collection_id=copied.parent_collection_id or target_cid
+        )
 
     return await _run_with_fallback(
         profile_dir,

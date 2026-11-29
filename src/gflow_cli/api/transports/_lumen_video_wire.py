@@ -580,6 +580,9 @@ class VideoDryRunPlan:
     camera_motion: CameraPreset | None = None
     camera_position: CameraPreset | None = None
     segment_prompts: tuple[str, ...] = ()
+    # This is made by Lumen.
+    scene_id: str | None = None
+    scene_position: int | None = None
     wire_preview: dict[str, Any] | None = None
     notes: tuple[str, ...] = ()
 
@@ -613,6 +616,9 @@ class VideoDryRunPlan:
             "camera_motion": self.camera_motion.to_dict() if self.camera_motion else None,
             "camera_position": self.camera_position.to_dict() if self.camera_position else None,
             "segment_prompts": list(self.segment_prompts),
+            # This is made by Lumen.
+            "scene_id": self.scene_id,
+            "scene_position": self.scene_position,
             "wire_preview": self.wire_preview,
             "notes": list(self.notes),
         }
@@ -665,6 +671,11 @@ class ExtendChainStudioResult:
     final_workflow_id: str
     final_path: str | None
     stitched_path: str | None = None
+    # This is made by Lumen.
+    scene_id: str | None = None
+    scene_position: int | None = None
+    scene_export_path: str | None = None
+    in_place: bool = False
     partial: bool = False
     error_detail: str | None = None
     transport: str = "direct_http"
@@ -689,9 +700,14 @@ class ExtendChainStudioResult:
             "total_credits": self.total_credits,
             "media_id": self.final_media_id,
             "workflow_id": self.final_workflow_id,
-            "local_path": self.stitched_path or self.final_path,
+            "local_path": self.scene_export_path or self.stitched_path or self.final_path,
             "final_path": self.final_path,
             "stitched_path": self.stitched_path,
+            # This is made by Lumen.
+            "scene_id": self.scene_id,
+            "scene_position": self.scene_position,
+            "scene_export_path": self.scene_export_path,
+            "in_place": self.in_place,
             "partial": self.partial,
             "error": self.error_detail,
         }
@@ -1215,18 +1231,20 @@ def _trim_trailing_nones(items: list[object]) -> list[object]:
     return out
 
 
+# This is made by Lumen.
 def _ey_metadata(
     *,
     request_id: str,
     placeholder_id: str | None = None,
     workflow_id: str | None = None,
     collection_id: str | None = None,
+    scene_id: str | None = None,
 ) -> list[object]:
-    """Encode ``_.Ey`` metadata: ``[scene, wf, coll, None, req_id, placeholder_id]``."""
-    # lHb invariant: workflow_id and placeholder_id are mutually exclusive.
-    effective_placeholder = None if workflow_id is not None else placeholder_id
+    """Encode ``_.Dy``/``_.Ey`` metadata: ``[scene, wf, coll, None, req_id, placeholder_id]``."""
+    # m38dl invariant: workflow_id and placeholder_id are mutually exclusive.
+    effective_wf = None if placeholder_id is not None else workflow_id
     return _trim_trailing_nones(
-        [None, workflow_id, collection_id, None, request_id, effective_placeholder]
+        [scene_id, effective_wf, collection_id, None, request_id, placeholder_id]
     )
 
 
@@ -1235,6 +1253,7 @@ def _gn_resolution(resolution_code: int) -> list[int] | None:
     return [resolution_code] if resolution_code and resolution_code != 1 else None
 
 
+# This is made by Lumen.
 def _video_envelope(
     items: list[list[object]],
     *,
@@ -1242,8 +1261,10 @@ def _video_envelope(
     recaptcha_token: str,
     batch_id: str,
     audio_failure_pref: int = 1,
+    scene_id: str | None = None,
+    scene_position: int | None = None,
 ) -> list[object]:
-    """Outer ``[items, ctx (_.vx), batch_ctx (WM)]`` shared by all 6 video submit RPCs."""
+    """Outer ``[items, ctx (_.vx), batch_ctx (UM)]`` shared by all 6 video submit RPCs."""
     ctx: list[object] = [
         None,
         22,
@@ -1257,7 +1278,11 @@ def _video_envelope(
         None,
         [recaptcha_token, 1],
     ]
-    return [items, ctx, [batch_id, audio_failure_pref]]
+    batch_ctx: list[object] = [batch_id, audio_failure_pref]
+    if scene_id is not None:
+        # m38dl UM: field 4 (index 3) = mAb([scene_id, position]) via rAb(kAb, lAb).
+        batch_ctx.extend([None, [scene_id, scene_position if scene_position is not None else 0]])
+    return [items, ctx, batch_ctx]
 
 
 # This is made by Lumen.
@@ -1475,19 +1500,24 @@ def build_video_extend_payload(
     request_id: str,
     placeholder_id: str | None = None,
     workflow_id: str | None = None,
+    scene_id: str | None = None,
+    scene_position: int | None = None,
+    collection_id: str | None = None,
 ) -> list[object]:
-    """Build exact ``fZytfe`` (``_.Jy``) inner payload for one extend segment."""
+    """Build ``fZytfe`` (``_.Iy``/``_.eSa``) payload for standalone or in-scene extend."""
     xm = _video_xm(source_media_id)
     hn = build_video_prompt_document(prompt, media_refs=references, characters=characters)
     ey = _ey_metadata(
         request_id=request_id,
         placeholder_id=placeholder_id,
-        workflow_id=workflow_id,
+        workflow_id=None if scene_id is not None and placeholder_id is not None else workflow_id,
+        collection_id=collection_id,
+        scene_id=scene_id,
     )
     wm = [_frame_vm(r) for r in references] or None
     izb = [[c.entity_id] for c in characters] or None
     gn = _gn_resolution(resolution_code)
-    # _.Jy: 1=xM, 2=hN, 3=key, 4=aspect, 6=Ey, 8=Z, 9=wM, 10=zM, 11=izb, 12=gzb, 13=gN
+    # _.Iy: 1=xM, 2=hN, 3=key, 4=aspect, 6=Ey, 8=Z, 9=wM, 10=zM, 11=izb, 12=gzb, 13=gN
     item: list[object] = [
         xm,
         hn,
@@ -1508,6 +1538,8 @@ def build_video_extend_payload(
         project_id=project_id,
         recaptcha_token=recaptcha_token,
         batch_id=batch_id,
+        scene_id=scene_id,
+        scene_position=scene_position,
     )
 
 
