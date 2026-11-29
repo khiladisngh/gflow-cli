@@ -215,3 +215,21 @@ async def test_migrated_upscale_readable_refusal_wins_over_a_captured_blob() -> 
 
     with pytest.raises(WireFormatError, match="SPrCad RPC refused"):
         await _run(page)
+
+
+async def test_migrated_upscale_4k_direct_edit_route_for_collection_asset() -> None:
+    """Collection-filed assets are hidden from the root grid; `/edit/<media_id>` opens them directly."""
+    item_4k, holder = _replying_item("4K\nUpscaled", _make_sprcad_body(_PNG_B64))
+    page = fake_page([FakeItem("1K"), FakeItem("2K"), item_4k], tile=False)
+
+    async def _goto(url: str, **_kw) -> None:
+        page.url = url
+
+    page.goto = AsyncMock(side_effect=_goto)
+    holder.append(page)
+
+    assert await _run(page, TargetResolution.RES_4K) == _PNG_BYTES
+    assert item_4k.clicked
+    assert page.goto.await_count == 1
+    assert f"/edit/{_MEDIA_ID}" in page.url
+

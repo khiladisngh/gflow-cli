@@ -37,7 +37,9 @@ if TYPE_CHECKING:  # pragma: no cover - typing only
 log = structlog.get_logger(__name__)
 
 UPSCALE_RPCID = "SPrCad"
+MIGRATED_EDIT_URL = "https://flow.google.com/project/{project_id}/edit/{media_id}"
 _DEFAULT_TIMEOUT_S = 90.0
+_DIRECT_EDIT_TIMEOUT_MS = 8_000
 _MENU_TIMEOUT_MS = 5_000
 _ITEM_SETTLE_MS = 1_500
 
@@ -208,6 +210,31 @@ async def scroll_to_tile(page: Page, tile_selector: str, budget_ms: float) -> Lo
     return None
 
 
+async def _try_direct_edit_download_menu(
+    page: Page,
+    *,
+    project_id: str,
+    media_id: str,
+    timeout_ms: int = _DIRECT_EDIT_TIMEOUT_MS,
+) -> bool:
+    """Open Flow's per-asset detail view (`/project/<pid>/edit/<media_id>`) and its download menu.
+
+    Assets organized into Flow Collections are collapsed inside their collection card on the
+    project root grid (`img[data-media-id=...]` never mounts there), whereas `/edit/<media_id>`
+    opens both loose and collection-filed assets directly in ~2 s without scrolling a large grid.
+    """
+    edit_url = MIGRATED_EDIT_URL.format(project_id=project_id, media_id=media_id)
+    await page.goto(edit_url, wait_until="domcontentloaded")
+    if f"/edit/{media_id}" not in (page.url or ""):
+        return False
+    download_btn = await wait_for_or_none(page, DOWNLOAD_BUTTON_SELECTOR, timeout_ms)
+    if not download_btn:
+        return False
+    await download_btn.click()
+    await page.wait_for_timeout(500)
+    return True
+
+
 async def open_tile_download_menu(
     page: Page,
     *,
@@ -219,7 +246,10 @@ async def open_tile_download_menu(
     prefix: str,
     route: str,
 ) -> None:
-    """Open ``media_id``'s tile on the project grid, then its download menu."""
+    """Open ``media_id``'s detail download menu (direct `/edit/<media_id>` first, grid fallback)."""
+    if await _try_direct_edit_download_menu(page, project_id=project_id, media_id=media_id):
+        log.info("migrated_upscale.direct_edit_opened", project_id=project_id, media_id=media_id)
+        return
     await page.goto(
         MIGRATED_PROJECT_URL.format(project_id=project_id), wait_until="domcontentloaded"
     )
