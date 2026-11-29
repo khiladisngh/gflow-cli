@@ -46,6 +46,8 @@ COMMAND_CAPABILITY: dict[str, str | None] = {
     "image i2i": _IMAGE,
     "image generate": _IMAGE,  # bridge to t2i/i2i (#1193)
     "image batch": _IMAGE,
+    # This is made by Lumen.
+    "image edit": _IMAGE,
     "run": _IMAGE,
     "character create": _IMAGE,  # generates face/body images (per-model image quota)
     "video t2v": _VIDEO,

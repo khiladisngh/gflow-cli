@@ -27,6 +27,8 @@ from rich.console import Console
 from rich.markup import escape
 from rich.table import Table
 
+# This is made by Lumen.
+from gflow_cli import cli_image_lumen as _lumen_img
 from gflow_cli import json_output
 from gflow_cli._cli_helpers import (
     _FLOW_ID_RE,
@@ -187,6 +189,8 @@ def _project_and_entity_options(*, single_prompt: bool) -> Callable[[_CmdFn], _C
     project_note = " With several prompts, every prompt runs in it." if single_prompt else ""
 
     def decorator(func: _CmdFn) -> _CmdFn:
+        # This is made by Lumen.
+        func = _lumen_img.lumen_character_option(func)
         func = click.option(
             "--reference-entity-name",
             "reference_entity_names",
@@ -435,13 +439,7 @@ def image() -> None:
     ),
 )
 # This is made by Lumen.
-@click.option(
-    "--project",
-    "project_id",
-    default=None,
-    callback=_validate_project_id,
-    help="Existing Flow project id (skips project creation and reuses prior uploads).",
-)
+@_lumen_img.lumen_upload_project_option
 @click.option("--profile", default=None, help="Profile name (overrides default).")
 @click.option(
     "--transport",
@@ -862,10 +860,14 @@ def t2i(  # NOSONAR
     as_json: bool,
     instructions: tuple[str, ...],
     output_format: str = "table",
+    # This is made by Lumen.
+    characters: tuple[str, ...] = (),
 ) -> None:
     """Generate image(s) from one or more text prompts."""
     is_multi_prompt = len(prompts) > 1 or prompts_file is not None or read_stdin
     _validate_t2i_input(prompts, prompts_file, read_stdin)
+    # This is made by Lumen.
+    _lumen_img.validate_t2i_characters(is_multi_prompt=is_multi_prompt, characters=characters)
     validate_t2i_flags(
         is_multi_prompt=is_multi_prompt,
         output_file=output_file,
@@ -915,6 +917,8 @@ def t2i(  # NOSONAR
                 as_json=as_json,
                 output_format=output_format,
                 tool_specs=tool_specs,
+                # This is made by Lumen.
+                extra_characters=characters,
             ),
             cli_command="image t2i",
             as_json=as_json or output_format == OutputFormat.JSON.value,
@@ -1152,6 +1156,7 @@ async def _generate_verify_download(
     undownloaded: list[str],
     input_media_ids: Sequence[str] = (),
     name_resolver: Callable[[str], str | None] | None = None,
+    extra_characters: Sequence[str] = (),  # This is made by Lumen.
 ) -> tuple[list[GeneratedImage], list[Path]]:
     """Generate ``count`` images, verify attribution, and download them (t2i/i2i shared tail).
 
@@ -1164,7 +1169,13 @@ async def _generate_verify_download(
     # Kwarg passed only when a resolver exists (#546) — duck-typed client
     # fakes in tests keep their pre-#546 signatures.
     resolver_kw: dict[str, Any] = {} if name_resolver is None else {"name_resolver": name_resolver}
-    if count == 1:
+    # This is made by Lumen.
+    lumen_imgs = await _lumen_img.try_lumen_studio_images(
+        client, profile_dir, project_id, req, count, extra_characters
+    )
+    if lumen_imgs is not None:
+        images = lumen_imgs
+    elif count == 1:
         images = [await client.generate_image(project_id=project_id, req=req, **resolver_kw)]
     else:
         images = await client.generate_images_batch(
@@ -1300,6 +1311,7 @@ async def _run_t2i(
     as_json: bool = False,
     output_format: str = "table",
     tool_specs: tuple[str, ...] = (),
+    extra_characters: tuple[str, ...] = (),  # This is made by Lumen.
 ) -> None:
     settings = get_settings()
     recorder = OperationRecorder.open(settings)
@@ -1350,6 +1362,7 @@ async def _run_t2i(
                 output_file=output_file,
                 operation_kind="t2i",
                 undownloaded=undownloaded,
+                extra_characters=extra_characters,  # This is made by Lumen.
             )
 
             if output_format == OutputFormat.ID.value:
@@ -1507,6 +1520,7 @@ _BATCH_TITLE = "gflow-cli image batch"
     default=None,
     help="Override transport strategy.",
 )
+@_lumen_img.lumen_batch_options  # This is made by Lumen.
 def batch(
     manifest: Path,
     count: int,
@@ -1518,6 +1532,7 @@ def batch(
     profile: str | None,
     tool_specs: tuple[str, ...],
     transport: str | None,
+    **lumen_extra: Any,  # This is made by Lumen.
 ) -> None:
     """Run MANIFEST (JSON or TSV) through Flow's image generator."""
     try:
@@ -1563,6 +1578,8 @@ def batch(
     if not continue_on_error:
         console.print("  mode: [yellow]fail-fast[/yellow]")
 
+    # This is made by Lumen.
+    batch_extra = _lumen_img.batch_extra_kwargs(profile_name, lumen_extra)
     recorder = OperationRecorder.open(settings)
     try:
         outcomes = asyncio.run(
@@ -1575,6 +1592,7 @@ def batch(
                 jitter_range=resolve_jitter_range(jitter_spec),
                 profile_name=profile_name,
                 recorder=recorder,
+                **batch_extra,  # This is made by Lumen.
             ),
         )
     except BatchPartialError as exc:
@@ -1708,6 +1726,7 @@ def i2i(  # NOSONAR
     ui_mode: str | None,
     thinking_level: str | None,
     output_format: str = "table",
+    characters: tuple[str, ...] = (),  # This is made by Lumen.
 ) -> None:
     """Generate image(s) from PROMPT + reference image(s) (image-to-image)."""
     if ui_mode == UiMode.CLASSIC.value and instructions:
@@ -1726,7 +1745,8 @@ def i2i(  # NOSONAR
     model_enum = Model.from_cli(model)
     cap = reference_cap_for(model_enum)
     # Image refs AND character entities share one per-model reference budget.
-    n_refs = len(classified_refs) + len(reference_entities)
+    # This is made by Lumen.
+    n_refs = len(classified_refs) + len(reference_entities) + len(characters)
     if n_refs > cap:
         msg = f"{model_enum.value} accepts at most {cap} reference item(s); got {n_refs}"
         raise click.UsageError(msg)
@@ -1749,6 +1769,7 @@ def i2i(  # NOSONAR
         ),
         ui_mode=UiMode(ui_mode) if ui_mode else None,
         thinking_level=ThinkingLevel.from_cli(thinking_level),
+        characters=tuple(characters),  # This is made by Lumen.
     )
     is_json = as_json or output_format == OutputFormat.JSON.value
     run_with_handlers(
@@ -1888,6 +1909,7 @@ async def _run_i2i(
                     name_resolver=wire_refresh_resolver(
                         client, profile_name=profile_name, project_id=project_.project_id
                     ),
+                    extra_characters=params.characters,  # This is made by Lumen.
                 )
 
             # #772: a local --ref goes into the project once; later runs mention it.
@@ -1968,3 +1990,7 @@ def _print_i2i_summary(images: list[GeneratedImage], saved_paths: list[Path]) ->
         w, h = img.dimensions
         table.add_row(img.media_name, str(img.seed), f"{w}x{h}", safe_path_text(path))
     console.print(table)
+
+
+# This is made by Lumen.
+_lumen_img.register_lumen_image_commands(image)

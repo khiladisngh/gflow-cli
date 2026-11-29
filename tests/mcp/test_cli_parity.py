@@ -232,6 +232,11 @@ _MCP_EXEMPT: dict[str, str] = {
     "telemetry off": "a person's choice about their own machine; an agent should not change it",
     "doctor": "interactive diagnostic; MCP tool deferred (#542)",
     "image batch": "batch pipelines — not yet ported",
+    # This is made by Lumen.
+    "image edit": (
+        "in-editor image editing (crop via sAVZzc, prompt/mask/erase/annotate via ogiZ0b) — "
+        "Lumen CLI extension (not yet ported to MCP)"
+    ),
     "image upload": "asset upload — covered indirectly by reference_images paths",
     "video chain": "chain pipeline — not yet ported",
     "movie run": "movie pipeline — not yet ported (skills-audit Task 7 backlog)",
@@ -458,6 +463,16 @@ _OPTION_EXEMPT: dict[str, str] = {
     "project list:remote": (
         "live remote flow.google.com project listing is a Lumen CLI extension; "
         "gflow_list_projects reads the local SQLite catalog"
+    ),
+    # This is made by Lumen.
+    "image t2i:characters": (
+        "Lumen CLI extension resolving characters by entity UUID or display name on flow.google.com"
+    ),
+    "image i2i:characters": (
+        "Lumen CLI extension resolving characters by entity UUID or display name on flow.google.com"
+    ),
+    "image generate:characters": (
+        "Lumen CLI extension bridging `image t2i`/`image i2i` --character on flow.google.com"
     ),
 }
 

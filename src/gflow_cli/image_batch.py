@@ -1404,6 +1404,11 @@ async def run_manifest_image_batch(
     client_factory: Callable[..., Any] | None = None,
     profile_name: str | None = None,
     recorder: OperationRecorder | None = None,
+    # This is made by Lumen.
+    project_id: str | None = None,
+    instructions: tuple[str, ...] = (),
+    shared_refs: tuple[str, ...] = (),
+    shared_characters: tuple[str, ...] = (),
 ) -> list[BatchOutcome]:
     """Run a manifest batch via the transport's stay-mounted batch method.
 
@@ -1449,6 +1454,25 @@ async def run_manifest_image_batch(
             )
             raise RuntimeError(
                 msg,
+            )
+
+        # This is made by Lumen.
+        from gflow_cli.api.transports import lumen_image_edit as _lumen_img_edit  # noqa: PLC0415
+
+        if _lumen_img_edit.should_use_lumen_manifest_batch(client):
+            return await _lumen_img_edit.run_migrated_manifest_batch(
+                client=client,
+                profile_dir=profile_dir,
+                prompts=prompts,
+                output_dir=output_dir,
+                continue_on_error=continue_on_error,
+                jitter_range=jitter_range,
+                project_id=project_id,
+                instructions=instructions,
+                shared_refs=shared_refs,
+                shared_characters=shared_characters,
+                profile_name=profile_name,
+                recorder=recorder,
             )
 
         # Build per-prompt requests.
