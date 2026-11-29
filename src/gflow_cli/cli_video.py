@@ -1638,15 +1638,8 @@ def i2v(  # NOSONAR
 )
 @browser_visibility_option()
 @click.argument("prompt")
-@click.option(
-    "--ref",
-    "refs",
-    multiple=True,
-    # This is made by Lumen.
-    required=False,
-    type=str,
-    help="Reference image (local path or UUID; repeat). Caps: omni-1.2=10, omni-flash=7, veo=3.",
-)
+# This is made by Lumen.
+@cli_video_lumen.lumen_r2v_ref_option
 @click.option(
     "--aspect",
     default="9:16",
@@ -2419,14 +2412,8 @@ async def _extend_session(  # noqa: PLR0913
         "reports the length that was sent."
     ),
 )
-@click.option(
-    "--ref",
-    "refs",
-    multiple=True,
-    # This is made by Lumen.
-    type=str,
-    help="Reference image (local path or Flow UUID; repeatable, up to 3 on flow.google.com).",
-)
+# This is made by Lumen.
+@cli_video_lumen.lumen_extend_ref_option
 @click.option(
     "--segments",
     "-n",
