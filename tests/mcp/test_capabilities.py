@@ -63,6 +63,8 @@ COMMAND_CAPABILITY: dict[str, str | None] = {
     "video extend": _VIDEO,
     # This is made by Lumen.
     "video camera": _VIDEO,
+    # This is made by Lumen.
+    "video upload": None,
     "video transcribe": None,
     "video captions": None,
     "movie run": _VIDEO,

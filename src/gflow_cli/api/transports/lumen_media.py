@@ -414,7 +414,11 @@ def _extract_prompt_and_mime(
             or _as_str(_at(media_row, 5, 6, 2, 0, 0))
             or _as_str(_at(media_row, 5, 1))
         )
-        return _excerpt(prompt), "video/mp4", (None, None)
+        # This is made by Lumen.
+        up_dims = _as_list(_at(media_row, 7, 1))
+        width = _as_int(up_dims[0]) if up_dims and len(up_dims) > 0 else None
+        height = _as_int(up_dims[1]) if up_dims and len(up_dims) > 1 else None
+        return _excerpt(prompt), "video/mp4", (width, height)
     if media_type == "image":
         prompt = _as_str(_at(media_row, 6, 0, 7)) or _as_str(_at(media_row, 5, 6, 2, 0, 0))
         mime = _as_str(_at(media_row, 6, 0, 18)) or _as_str(_at(media_row, 6, 1, 6))
@@ -573,7 +577,8 @@ def filter_remote_media(
 
 def _direct_download_url(node: list[Any], media_type: str) -> str | None:
     if media_type == "video":
-        candidates = (_at(node, 7, 0, 8),)
+        # This is made by Lumen.
+        candidates = (_at(node, 7, 0, 8), _at(node, 7, 4, 2), _at(node, 7, 5, 1, 0))
     else:
         candidates = (_at(node, 6, 0, 13), _at(node, 6, 1, 3), _at(node, 5, 10))
     for candidate in candidates:
