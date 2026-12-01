@@ -10,8 +10,9 @@ migrated ``image batch``) so ``cli_image.py`` stays concise and rebase-friendly.
 # This is made by Lumen.
 from __future__ import annotations
 
+import json
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, TypeVar
+from typing import TYPE_CHECKING, Any, TypeVar, cast
 
 import click
 from rich.console import Console
@@ -39,7 +40,8 @@ from gflow_cli.api.image import (
     ThinkingLevel,
     reference_cap_for,
 )
-from gflow_cli.api.transports import lumen_image_edit
+from gflow_cli.api.image_upscale import TargetResolution
+from gflow_cli.api.transports import lumen_image_edit, lumen_image_upscale
 from gflow_cli.api.video import is_media_uuid
 from gflow_cli.config import get_settings
 
@@ -583,10 +585,227 @@ def edit_subcommand(  # NOSONAR(S107) - one parameter per Click option
     )
 
 
+# ---------------------------------------------------------------------------
+# `gflow image upscale-batch` (single-session concurrent direct SPrCad)
+# ---------------------------------------------------------------------------
+
+
+# This is made by Lumen.
+_UPSCALE_SCALES: dict[str, TargetResolution] = {
+    "2k": TargetResolution.RES_2K,
+    "4k": TargetResolution.RES_4K,
+}
+
+
+# This is made by Lumen.
+def _load_batch_media_ids(
+    media_ids: tuple[str, ...],
+    ids_file: Path | None,
+) -> tuple[str, ...]:
+    collected: list[str] = [m.strip() for m in media_ids if m.strip()]
+    if ids_file is not None:
+        raw = ids_file.read_text(encoding="utf-8").strip()
+        if raw.startswith("["):
+            parsed: object = json.loads(raw)
+            if not isinstance(parsed, list):
+                msg = f"--ids-file {ids_file} JSON must be a list of media UUID strings."
+                raise click.UsageError(msg)
+            parsed_items = cast("list[object]", parsed)
+            if not all(isinstance(x, str) for x in parsed_items):
+                msg = f"--ids-file {ids_file} JSON must be a list of media UUID strings."
+                raise click.UsageError(msg)
+            collected.extend(
+                item.strip() for item in parsed_items if isinstance(item, str) and item.strip()
+            )
+        else:
+            for line in raw.splitlines():
+                tok = line.strip()
+                if tok and not tok.startswith("#"):
+                    collected.append(tok)
+    deduped = tuple(dict.fromkeys(collected))
+    if not deduped:
+        msg = "Provide at least one MEDIA_ID argument or a non-empty --ids-file."
+        raise click.UsageError(msg)
+    for mid in deduped:
+        if not is_media_uuid(mid):
+            msg = f"Invalid MEDIA_ID {mid!r}: expected a 36-character Flow media UUID."
+            raise click.UsageError(msg)
+    return deduped
+
+
+# This is made by Lumen.
+def _emit_upscale_batch_result(
+    result: lumen_image_upscale.UpscaleBatchResult,
+    *,
+    output_format: str,
+    is_json: bool,
+) -> None:
+    if is_json or output_format == OutputFormat.JSON.value:
+        json_output.emit(result.to_dict())
+        return
+    if output_format == OutputFormat.ID.value:
+        for item in result.items:
+            if item.ok and item.path is not None:
+                click.echo(safe_path_text(item.path))
+        return
+    table = Table(
+        title=(
+            f"gflow image upscale-batch ({result.scale.upper()} — "
+            f"{result.succeeded}/{result.requested} ok)"
+        )
+    )
+    table.add_column("media_id", overflow="fold")
+    table.add_column("status")
+    table.add_column("dimensions")
+    table.add_column("transport")
+    table.add_column("secs")
+    table.add_column("output_path", overflow="fold")
+    for item in result.items:
+        dims = f"{item.width}x{item.height}" if (item.width and item.height) else "-"
+        out_str = (
+            safe_path_text(item.path)
+            if item.ok and item.path is not None
+            else (item.error or "failed")
+        )
+        table.add_row(
+            item.media_id,
+            "ok" if item.ok else "failed",
+            dims,
+            item.transport,
+            f"{item.elapsed_s:.1f}",
+            out_str,
+        )
+    console.print(table)
+
+
+# This is made by Lumen.
+@spends_credits(False)
+@click.command(
+    "upscale-batch",
+    short_help="Batch-upscale images (2K/4K) in one session via concurrent direct SPrCad.",
+    help=(
+        "Upscale multiple Flow images to 2K or 4K in a single browser session (0 credits; "
+        "4K requires Flow Ultra).\n\n"
+        "Reuses one headless browser and session shell across the entire batch, sending "
+        "concurrent direct ``SPrCad`` batchexecute requests bounded by ``--concurrency`` "
+        "(default 4, max 6) with automatic same-browser UI fallback if direct ``SPrCad`` "
+        "hits wire drift. Already-saved files in ``--out`` are skipped unless ``--overwrite`` "
+        "is passed.\n\n"
+        "\b\n"
+        "Examples:\n"
+        "  gflow image upscale-batch <uuid1> <uuid2> --scale 4k --project <pid> --out ./4k\n"
+        "  gflow image upscale-batch --ids-file ids.json --scale 4k --project <pid> --json"
+    ),
+)
+@click.argument("media_ids", nargs=-1, metavar="[MEDIA_ID ...]")
+@click.option(
+    "--ids-file",
+    "ids_file",
+    default=None,
+    type=click.Path(exists=True, dir_okay=False, readable=True, resolve_path=True, path_type=Path),
+    help="Path to a newline-delimited text file or JSON list of Flow media UUIDs.",
+)
+@click.option(
+    "--scale",
+    "scale",
+    required=True,
+    type=click.Choice(["2k", "4k"], case_sensitive=False),
+    help="Target resolution: 2k or 4k (4k requires Flow Ultra; 0 credits).",
+)
+@click.option(
+    "--project",
+    "project_id",
+    default=None,
+    callback=_validate_project_id,
+    help="Flow project ID owning the media items (or GFLOW_CLI_PROJECT).",
+)
+@click.option(
+    "--out",
+    "out",
+    default=None,
+    type=click.Path(file_okay=False, path_type=Path),
+    help="Output directory (files written under <out>/images/YYYY-MM-DD/<uuid>_<scale>.jpg).",
+)
+@click.option(
+    "--concurrency",
+    "concurrency",
+    default=4,
+    show_default=True,
+    type=click.IntRange(1, 6),
+    help="Maximum concurrent direct SPrCad upscale requests (1-6).",
+)
+@click.option(
+    "--overwrite",
+    is_flag=True,
+    default=False,
+    help="Re-upscale even when a valid <uuid>_<scale> file already exists in --out.",
+)
+@click.option(
+    "--transport",
+    "transport",
+    default=None,
+    type=click.Choice(["direct_http", "ui_automation"]),
+    help="Override transport (default: direct_http with automatic same-browser UI fallback).",
+)
+@click.option("--profile", default=None, help="Profile name (overrides default).")
+@output_format_option(has_out_file=False)
+def upscale_batch_subcommand(  # NOSONAR(S107) - one parameter per Click option
+    media_ids: tuple[str, ...],
+    ids_file: Path | None,
+    scale: str,
+    project_id: str | None,
+    out: Path | None,
+    concurrency: int,
+    overwrite: bool,
+    transport: str | None,
+    profile: str | None,
+    output_format: str = "table",
+    as_json: bool = False,
+) -> None:
+    """Upscale a batch of Flow images to 2K or 4K in one browser session (0 credits)."""
+    resolved_ids = _load_batch_media_ids(media_ids, ids_file)
+    profile_name = _resolve_profile(profile)
+    resolved_project = default_project(project_id, None, profile_name)
+    if resolved_project is None:
+        msg = "--project is required (or set GFLOW_CLI_PROJECT)."
+        raise click.UsageError(msg)
+    scale_label = scale.lower()
+    target_res = _UPSCALE_SCALES[scale_label]
+    settings = get_settings()
+    out_dir = out if out is not None else settings.output_dir
+    provider_dir = _make_provider_dir(profile_name)
+    is_json = as_json or output_format == OutputFormat.JSON.value
+
+    async def _act() -> None:
+        result = await lumen_image_upscale.upsample_images_batch(
+            provider_dir,
+            media_ids=resolved_ids,
+            project_id=resolved_project,
+            target_resolution=target_res,
+            scale_label=scale_label,
+            out_dir=out_dir,
+            concurrency=concurrency,
+            overwrite=overwrite,
+            transport=transport,
+            settings=settings,
+        )
+        _emit_upscale_batch_result(result, output_format=output_format, is_json=is_json)
+        if result.succeeded == 0 and result.failed > 0:
+            raise click.exceptions.Exit(1)
+
+    run_with_handlers(
+        _act,
+        cli_command="image upscale-batch",
+        as_json=is_json,
+        output_format=output_format,
+    )
+
+
 # This is made by Lumen.
 def register_lumen_image_commands(image_group: click.Group) -> None:
-    """Register Lumen image studio subcommands (``edit``) onto ``gflow image``."""
+    """Register Lumen image studio subcommands (edit, upscale-batch) onto ``gflow image``."""
     image_group.add_command(edit_subcommand, name="edit")
+    image_group.add_command(upscale_batch_subcommand, name="upscale-batch")
 
 
 # This is made by Lumen. (end)

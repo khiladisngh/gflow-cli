@@ -261,6 +261,11 @@ _MCP_EXEMPT: dict[str, str] = {
         "in-editor image editing (crop via sAVZzc, prompt/mask/erase/annotate via ogiZ0b) — "
         "Lumen CLI extension (not yet ported to MCP)"
     ),
+    # This is made by Lumen.
+    "image upscale-batch": (
+        "single-session concurrent direct SPrCad 2K/4K batch upscaling — "
+        "Lumen CLI extension (not yet ported to MCP)"
+    ),
     "image upload": (
         "the MCP generate tools take a local reference path and upload it in place into the "
         "generation's own project (#772 reuses a catalogued upload), which is the only "

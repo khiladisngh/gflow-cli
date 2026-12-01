@@ -103,6 +103,10 @@ gflow image edit <media-or-wf-uuid|path> --project ID [--prompt TEXT] \
                  [--out DIR | --out-file FILE] [--profile NAME] [-o table|json|id] [--json]
                  # flow.google.com in-editor editing: server-side crop via sAVZzc (0 credits), generative edits via ogiZ0b (type=2 base image, 0 credits on nano2), masked inpainting/erase & RGBA annotation overlays via hidden maseQ upload; zero signed URLs in output; magic-byte verified downloads
 gflow image upscale <mediaId> --scale {2k|4k} [--project ID] [--out DIR] [--json]  # 4K is Ultra-only
+gflow image upscale-batch [MEDIA_ID ...] [--ids-file FILE] --scale {2k|4k} --project ID \
+                          [--out DIR] [--concurrency 1..6] [--overwrite] \
+                          [--transport direct_http|ui_automation] [--profile NAME] [-o table|json|id] [--json]
+                          # single-session concurrent direct SPrCad 2K/4K batch upscaling (0 credits; 4K Ultra-only) with automatic same-browser UI fallback and cached-file skip
 gflow image batch <manifest.tsv|manifest.json> [--project ID] [--ref PATH_OR_UUID]... \
                   [--character ID_OR_NAME]... [-i TEXT]... [-n 1..4] [--aspect ...] [--out DIR]
                   # shared project, up to 5 prompts; runs via direct ogiZ0b on flow.google.com; refuses per-row ref fields in manifest (exit 11)

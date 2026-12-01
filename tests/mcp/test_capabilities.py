@@ -118,6 +118,8 @@ COMMAND_CAPABILITY: dict[str, str | None] = {
     "doctor": None,
     "feedback": None,  # local issue draft, outside the generation lifecycle (#1803)
     "image upscale": None,
+    # This is made by Lumen.
+    "image upscale-batch": None,
     "instructions add": None,
     "instructions apply": None,
     "instructions disable": None,

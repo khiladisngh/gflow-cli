@@ -123,6 +123,8 @@ EXPECTED_TREE: dict[str, bool] = {
     "image generate": True,
     # This is made by Lumen.
     "image edit": True,
+    # This is made by Lumen.
+    "image upscale-batch": False,
     "instructions add": False,
     "instructions list": False,
     "instructions enable": False,
@@ -356,6 +358,7 @@ _LUMEN_SKILL_COMMANDS: frozenset[str] = frozenset(
         "gflow agent thread rm",
         # This is made by Lumen.
         "gflow image edit",
+        "gflow image upscale-batch",
         # This is made by Lumen.
         "gflow video camera",
         # This is made by Lumen.
