@@ -1415,3 +1415,55 @@ def test_live_http_submit_attempt_blocks_unknown_rpc_and_redacts() -> None:
     preset: CameraPreset | None = decode_camera_preset_enum(2)
     assert preset is not None and preset.cli_name == "dolly-in"
     assert isinstance(httpx.AsyncBaseTransport(), httpx.AsyncBaseTransport)
+
+
+# This is made by Lumen.
+@pytest.mark.asyncio
+async def test_submit_poll_download_unwraps_direct_attempt_ended(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from gflow_cli.api.submit_policy import DirectAttemptEnded, Indeterminate
+    from gflow_cli.errors import NetworkError
+
+    async def _fake_shell(*_a: Any, **_kw: Any) -> Any:
+        return type(
+            "Shell",
+            (),
+            {"at": "tok", "bl": "bl", "fsid": "sid", "origin": "https://flow.google.com"},
+        )()
+
+    async def _fake_headers(*_a: Any, **_kw: Any) -> dict[str, str]:
+        return {}
+
+    async def _boom_send(*_a: Any, **_kw: Any) -> Any:
+        raise DirectAttemptEnded(
+            Indeterminate(rpcid="MZZa6b", cause="rpc error: ['TEST_CAUSE']", status=200),
+            error=NetworkError(
+                detail="rpc error: ['TEST_CAUSE'] on a video r2v; not resent",
+                status=200,
+            ),
+        )
+
+    class _Tok:
+        async def mint(self, _action: str) -> str:
+            return "tok"
+
+    monkeypatch.setattr(lumen_video_studio, "_shell", _fake_shell)
+    monkeypatch.setattr(lumen_video_studio, "_session_headers", _fake_headers)
+    monkeypatch.setattr(lumen_video_studio._LumenVideoSubmitAttempt, "send", _boom_send)
+    ctx = lumen_video_studio._RuntimeCtx(
+        profile_dir=tmp_path,
+        project_id=_PID,
+        settings=lumen_video_studio.get_settings(),
+        page=cast("Any", object()),
+        tokens=cast("Any", _Tok()),
+    )
+    with pytest.raises(NetworkError, match="TEST_CAUSE"):
+        await lumen_video_studio._submit_poll_download_video(
+            ctx,
+            rpc_id="MZZa6b",
+            noun="video r2v",
+            payload=[[], [None] * 11],
+            out_dir=tmp_path,
+            output_file=tmp_path / "out.mp4",
+        )

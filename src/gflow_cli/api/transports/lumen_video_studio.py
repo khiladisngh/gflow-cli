@@ -696,57 +696,74 @@ async def _submit_poll_download_video(
     """Mint, send ONE billed video RPC, poll ``jwpduf``, and download verified MP4 via ``as29s``."""
     assert ctx.project_id is not None and ctx.page is not None and ctx.tokens is not None
     attempt = _LumenVideoSubmitAttempt(rpc_id, noun, ctx.profile_dir, ctx.tokens)
-    async with _client(ctx.http_transport) as client, attempt:
-        shell = await _shell(client, ctx.page, ctx.profile_dir)
-        token = await attempt.mint()
-        body = encode_video_rpc_body(rpc_id, _inject_recaptcha_token(payload, token), shell.at)
-        source = source_path or f"/project/{ctx.project_id}"
-        headers = await _session_headers(ctx.page, ctx.profile_dir)
-        response = await attempt.send(client, _post_request(rpc_id, source, shell, headers, body))
-        submitted = _parse_submit_record(rpc_id, response.text)
-        log.info(
-            "lumen.video.submitted",
-            rpc_id=rpc_id,
-            status=response.status_code,
-            media_id=submitted.workflow_id,
-            workflow_id=submitted.media_id,
-        )
-        if on_started is not None:
-            maybe = on_started(
-                VideoStarted(
-                    media_id=submitted.workflow_id,
-                    project_id=ctx.project_id,
-                    flow_operation_id=submitted.workflow_id,
-                    workflow_id=submitted.media_id,
-                )
+    try:
+        async with _client(ctx.http_transport) as client, attempt:
+            shell = await _shell(client, ctx.page, ctx.profile_dir)
+            token = await attempt.mint()
+            body = encode_video_rpc_body(rpc_id, _inject_recaptcha_token(payload, token), shell.at)
+            source = source_path or f"/project/{ctx.project_id}"
+            headers = await _session_headers(ctx.page, ctx.profile_dir)
+            response = await attempt.send(
+                client, _post_request(rpc_id, source, shell, headers, body)
             )
-            if asyncio.iscoroutine(maybe):
-                await maybe
-
-        async def _read(read_rpc: str, read_payload: object) -> str:
-            read_headers = await _session_headers(ctx.page, ctx.profile_dir)  # type: ignore[arg-type]
-            req_body = build_rpc_body(read_rpc, read_payload, shell.at)
-            read_req = _post_request(read_rpc, source, shell, read_headers, req_body)
-            reply = await client.send(read_req)
-            if reply.status_code != 200:
-                raise NetworkError(
-                    detail=f"batchexecute {read_rpc} answered HTTP {reply.status_code}",
-                    status=reply.status_code,
-                    route=f"batchexecute:{read_rpc}",
-                    next_action="reconcile",
-                    remediation_hint=_RECONCILE_HINT,
-                )
-            return reply.text
-
-        record = await _poll_jwpduf(
-            _read, submitted.workflow_id, timeout_s=poll_timeout_s, interval_s=poll_interval_s
-        )
-        local_path: Path | None = None
-        if download and record.is_done:
-            mp4_bytes = await _fetch_verified_mp4(client, _read, record)
-            local_path = await _write_video_file(
-                mp4_bytes, out_dir, output_file, record.workflow_id
+            submitted = _parse_submit_record(rpc_id, response.text)
+            log.info(
+                "lumen.video.submitted",
+                rpc_id=rpc_id,
+                status=response.status_code,
+                media_id=submitted.workflow_id,
+                workflow_id=submitted.media_id,
             )
+            if on_started is not None:
+                maybe = on_started(
+                    VideoStarted(
+                        media_id=submitted.workflow_id,
+                        project_id=ctx.project_id,
+                        flow_operation_id=submitted.workflow_id,
+                        workflow_id=submitted.media_id,
+                    )
+                )
+                if asyncio.iscoroutine(maybe):
+                    await maybe
+
+            async def _read(read_rpc: str, read_payload: object) -> str:
+                read_headers = await _session_headers(ctx.page, ctx.profile_dir)  # type: ignore[arg-type]
+                req_body = build_rpc_body(read_rpc, read_payload, shell.at)
+                read_req = _post_request(read_rpc, source, shell, read_headers, req_body)
+                reply = await client.send(read_req)
+                if reply.status_code != 200:
+                    raise NetworkError(
+                        detail=f"batchexecute {read_rpc} answered HTTP {reply.status_code}",
+                        status=reply.status_code,
+                        route=f"batchexecute:{read_rpc}",
+                        next_action="reconcile",
+                        remediation_hint=_RECONCILE_HINT,
+                    )
+                return reply.text
+
+            record = await _poll_jwpduf(
+                _read, submitted.workflow_id, timeout_s=poll_timeout_s, interval_s=poll_interval_s
+            )
+            local_path: Path | None = None
+            if download and record.is_done:
+                mp4_bytes = await _fetch_verified_mp4(client, _read, record)
+                local_path = await _write_video_file(
+                    mp4_bytes, out_dir, output_file, record.workflow_id
+                )
+    except DirectAttemptEnded as ended:
+        if ended.error is not None:
+            raise ended.error from ended
+        cause = (
+            ended.outcome.cause
+            if isinstance(ended.outcome, Indeterminate)
+            else ended.outcome.reason
+        )
+        raise NetworkError(
+            detail=f"{cause} on a {noun}",
+            route=f"batchexecute:{rpc_id}",
+            next_action="none" if isinstance(ended.outcome, NotSent) else "reconcile",
+            remediation_hint=None if isinstance(ended.outcome, NotSent) else _RECONCILE_HINT,
+        ) from ended
     return record, local_path
 
 
