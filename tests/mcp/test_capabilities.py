@@ -121,6 +121,8 @@ COMMAND_CAPABILITY: dict[str, str | None] = {
     "image upscale": None,
     "image layers": None,
     "image svg": None,
+    # This is made by Lumen.
+    "image upscale-batch": None,
     "instructions add": None,
     "instructions apply": None,
     "instructions disable": None,
