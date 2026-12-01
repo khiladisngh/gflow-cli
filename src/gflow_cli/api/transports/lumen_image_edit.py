@@ -83,6 +83,7 @@ from gflow_cli.errors import (
     FlowApiError,
     GFlowError,
     MediaDownloadError,
+    NetworkError,
     WireFormatError,
 )
 from gflow_cli.paths import extension_from_magic, validate_job_id
@@ -595,31 +596,48 @@ async def _post_hidden_upload(
     mime = _UPLOAD_MIME.get(ext, "image/png")
     page, tokens = _client_mint_handles(client, project_id)
     attempt = SubmitAttempt(_UPLOAD_SPEC, profile_dir, tokens)
-    async with _client(None) as hc, attempt:
-        shell = await _shell(hc, page, profile_dir)
-        tok = await attempt.mint()
-        body = build_hidden_maseq_body(
-            project_id=project_id,
-            recaptcha_token=tok,
-            at_token=shell.at,
-            image_bytes=image_bytes,
-            mime=mime,
-            display_name=display_name,
-            request_ids=(str(uuid.uuid4()).upper(), str(uuid.uuid4()).upper()),
-            workflow_id=workflow_id,
-            is_hidden=is_hidden,
-        )
-        headers = await _session_headers(page, profile_dir)
-        src = (
-            f"/project/{project_id}/edit/{workflow_id}" if workflow_id else f"/project/{project_id}"
-        )
-        resp = await attempt.send(hc, _post_request(UPLOAD_IMAGE_RPC, src, shell, headers, body))
-        media_id = _first_uuid(resp.text)
-        if media_id is None:
-            raise WireFormatError(
-                detail="direct maseQ upload returned no media id",
-                route=f"batchexecute:{UPLOAD_IMAGE_RPC}",
+    try:
+        async with _client(None) as hc, attempt:
+            shell = await _shell(hc, page, profile_dir)
+            tok = await attempt.mint()
+            body = build_hidden_maseq_body(
+                project_id=project_id,
+                recaptcha_token=tok,
+                at_token=shell.at,
+                image_bytes=image_bytes,
+                mime=mime,
+                display_name=display_name,
+                request_ids=(str(uuid.uuid4()).upper(), str(uuid.uuid4()).upper()),
+                workflow_id=workflow_id,
+                is_hidden=is_hidden,
             )
+            headers = await _session_headers(page, profile_dir)
+            src = (
+                f"/project/{project_id}/edit/{workflow_id}"
+                if workflow_id
+                else f"/project/{project_id}"
+            )
+            resp = await attempt.send(
+                hc, _post_request(UPLOAD_IMAGE_RPC, src, shell, headers, body)
+            )
+            media_id = _first_uuid(resp.text)
+            if media_id is None:
+                raise WireFormatError(
+                    detail="direct maseQ upload returned no media id",
+                    route=f"batchexecute:{UPLOAD_IMAGE_RPC}",
+                )
+    except DirectAttemptEnded as ended:
+        if ended.error is not None:
+            raise ended.error from ended
+        cause = (
+            ended.outcome.cause
+            if isinstance(ended.outcome, Indeterminate)
+            else ended.outcome.reason
+        )
+        raise NetworkError(
+            detail=f"{cause} on image upload (maseQ)",
+            route=f"batchexecute:{UPLOAD_IMAGE_RPC}",
+        ) from ended
     return ImageRef(name=media_id, display_name=display_name, in_project=True)
 
 
