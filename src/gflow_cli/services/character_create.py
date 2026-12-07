@@ -30,17 +30,22 @@ from __future__ import annotations
 
 import contextlib
 import dataclasses
+
+# This is made by Lumen.
+import re
+import tempfile
+from pathlib import Path
 from typing import TYPE_CHECKING, cast
 
 import structlog
 
 from gflow_cli.api.character import CharacterCreateResult, CharacterImageRequest
 from gflow_cli.display_names import check_name
-from gflow_cli.errors import DataStoreError
+
+# This is made by Lumen.
+from gflow_cli.errors import AuthExpiredError, DataStoreError
 
 if TYPE_CHECKING:
-    from pathlib import Path
-
     from gflow_cli.api.client import FlowApiClient
     from gflow_cli.api.transports.migrated_character import CreatedCharacter
     from gflow_cli.data.recorder import OperationRecorder
@@ -146,6 +151,163 @@ async def _rollback_if_unbilled(
     recorder.record_character_abandoned(row_id=row_id, exc=exc)
 
 
+# This is made by Lumen.
+def _character_image_model(cli_model: str) -> object:
+    from gflow_cli.api.image import Model  # noqa: PLC0415
+
+    if cli_model.strip().lower() in ("nanopro", "nano-pro"):
+        return Model.GEM_PIX_2
+    return Model.NARWHAL
+
+
+# This is made by Lumen.
+def _should_use_migrated_prompt_create(client: FlowApiClient) -> bool:
+    flow_host = getattr(getattr(client, "settings", None), "flow_host", None)
+    return (
+        flow_host != "labs.google"
+        and callable(getattr(client, "create_character_from_files", None))
+        and callable(getattr(client, "generate_image", None))
+        and (
+            getattr(client, "_page", None) is not None
+            or getattr(client, "_context", None) is not None
+        )
+    )
+
+
+# This is made by Lumen.
+async def _create_entity_or_migrated_prompts(
+    client: FlowApiClient,
+    recorder: OperationRecorder,
+    *,
+    profile_name: str,
+    profile_dir: Path,
+    project_id: str,
+    name: str,
+    face: CharacterImageRequest,
+    body: CharacterImageRequest | None,
+    voice: str | None,
+    personality: str | None,
+) -> tuple[str | None, CharacterCreateResult | None]:
+    flow_host = getattr(getattr(client, "settings", None), "flow_host", None)
+    if flow_host == "flow.google.com":
+        return None, await _character_create_migrated_from_prompts(
+            client,
+            recorder,
+            profile_name=profile_name,
+            profile_dir=profile_dir,
+            project_id=project_id,
+            name=name,
+            face=face,
+            body=body,
+            voice=voice,
+            personality=personality,
+        )
+    try:
+        return await client.create_entity(project_id), None  # type: ignore[attr-defined]
+    except AuthExpiredError:
+        if not _should_use_migrated_prompt_create(client):
+            raise
+        log.info("character_create.migrated_prompt_fallback", project_id=project_id, name=name)
+        return None, await _character_create_migrated_from_prompts(
+            client,
+            recorder,
+            profile_name=profile_name,
+            profile_dir=profile_dir,
+            project_id=project_id,
+            name=name,
+            face=face,
+            body=body,
+            voice=voice,
+            personality=personality,
+        )
+
+
+# This is made by Lumen.
+async def _character_create_migrated_from_prompts(
+    client: FlowApiClient,
+    recorder: OperationRecorder,
+    *,
+    profile_name: str,
+    profile_dir: Path,
+    project_id: str,
+    name: str,
+    face: CharacterImageRequest,
+    body: CharacterImageRequest | None = None,
+    voice: str | None = None,
+    personality: str | None = None,
+) -> CharacterCreateResult:
+    """Create a prompt-generated character on flow.google.com (0 credits).
+
+    Generates the portrait (and optional front/side/back body turnaround seeded by
+    that portrait) via Flow's working image pipeline, then builds the Character
+    entity from those local files through the migrated character editor.
+    """
+    from gflow_cli.api.image import Aspect, GenerateImageRequest, Model  # noqa: PLC0415
+
+    base_out = getattr(client, "_out_dir", None)
+    slug = re.sub(r"[^a-z0-9]+", "_", name.strip().lower()).strip("_") or "character"
+    if isinstance(base_out, Path):
+        out_dir = base_out / "characters" / slug
+        out_dir.mkdir(parents=True, exist_ok=True)
+    else:
+        out_dir = Path(tempfile.mkdtemp(prefix=f"gflow-char-{slug}-"))
+
+    face_model = cast("Model", _character_image_model(face.model))
+    face_img = await client.generate_image(
+        project_id=project_id,
+        req=GenerateImageRequest(
+            prompt=face.prompt,
+            aspect=Aspect.PORTRAIT_THREE_FOUR,
+            model=face_model,
+        ),
+    )
+    saved_face = await client.download_image(face_img, out_dir / f"{slug}_face.jpg")
+    face_path = Path(str(saved_face))
+    saved_paths: list[str | None] = [str(face_path)]
+
+    body_path: Path | None = None
+    if body is not None:
+        body_model = cast("Model", _character_image_model(body.model))
+        turnaround_prompt = (
+            "Full-body character turnaround sheet showing front view, side profile view, "
+            "and back view of the exact same person from the reference portrait, plain "
+            f"neutral studio background: {body.prompt}"
+        )
+        body_img = await client.generate_image(
+            project_id=project_id,
+            req=GenerateImageRequest(
+                prompt=turnaround_prompt,
+                aspect=Aspect.LANDSCAPE,
+                model=body_model,
+                ref_paths=(face_path,),
+            ),
+        )
+        saved_body = await client.download_image(body_img, out_dir / f"{slug}_body.jpg")
+        body_path = Path(str(saved_body))
+        saved_paths.append(str(body_path))
+
+    created = await character_create_from_files(
+        client,
+        recorder,
+        profile_name=profile_name,
+        profile_dir=profile_dir,
+        project_id=project_id,
+        name=name,
+        portrait=face_path,
+        body=body_path,
+        voice=voice,
+        personality=personality,
+    )
+    return dataclasses.replace(
+        created,
+        image_paths=tuple(saved_paths),
+        generated_new=True,
+    )
+
+
+# This is made by Lumen. (end)
+
+
 async def character_create(
     client: FlowApiClient,
     recorder: OperationRecorder,
@@ -223,7 +385,22 @@ async def character_create(
         # ------------------------------------------------------------------
         # Step 2: create entity
         # ------------------------------------------------------------------
-        entity_id = await client.create_entity(project_id)  # type: ignore[attr-defined]
+        # This is made by Lumen.
+        created_id, migrated_res = await _create_entity_or_migrated_prompts(
+            client,
+            recorder,
+            profile_name=profile_name,
+            profile_dir=profile_dir,
+            project_id=project_id,
+            name=name,
+            face=face,
+            body=body,
+            voice=voice,
+            personality=personality,
+        )
+        if migrated_res is not None:
+            return migrated_res
+        entity_id = cast("str", created_id)
         log.info(
             "character_create.entity_created",
             project_id=project_id,

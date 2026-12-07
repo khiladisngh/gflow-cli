@@ -876,6 +876,40 @@ async def test_agent_info_methods_refuse_migrated_host_before_io(
     c._get_json = AsyncMock()  # type: ignore[method-assign]
     c._patch_json = AsyncMock()  # type: ignore[method-assign]
 
+    # This is made by Lumen.
+    # Under flow_host="auto", Lumen routes flow.google.com instructions through
+    # migrated_instructions (Zzl0ze slot 7 + Kcr7Ub) without calling labs HTTP endpoints;
+    # under flow_host="labs.google" (explicit pin -> "blocked"), exit 36 refusal still applies.
+    if flow_host == "auto":
+        from unittest.mock import MagicMock, patch
+
+        from gflow_cli.api.image import ProjectBrief
+
+        expected = ProjectBrief(enabled=True, cards=())
+        fake_page = c._page
+        c._checkout_page = AsyncMock(return_value=fake_page)  # type: ignore[method-assign]
+        c._checkin_page = MagicMock()  # type: ignore[method-assign]
+        with (
+            patch(
+                "gflow_cli.api.transports.migrated_instructions.read_agent_info",
+                new=AsyncMock(return_value=expected),
+            ) as mock_read,
+            patch(
+                "gflow_cli.api.transports.migrated_instructions.patch_agent_info",
+                new=AsyncMock(return_value={"enabled": True, "cards": []}),
+            ) as mock_patch,
+        ):
+            assert await c.get_agent_info("proj-1") == expected
+            assert await c.patch_agent_info("proj-1", enabled=True) == {
+                "enabled": True,
+                "cards": [],
+            }
+        mock_read.assert_awaited_once_with(fake_page, "proj-1")
+        mock_patch.assert_awaited_once_with(fake_page, "proj-1", enabled=True, cards=None)
+        c._get_json.assert_not_awaited()  # type: ignore[attr-defined]
+        c._patch_json.assert_not_awaited()  # type: ignore[attr-defined]
+        return
+
     with pytest.raises(FlowHostMigratedError) as exc_get:
         await c.get_agent_info("proj-1")
     assert exc_get.value.charged == "no"
