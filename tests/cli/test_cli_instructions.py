@@ -423,8 +423,11 @@ def test_toggle_mode_off(monkeypatch):
 
 
 def test_instructions_commands_refuse_migrated_host_exit_36(monkeypatch, tmp_path: Path):
-    """#1812: `instructions` refuses flow.google.com with exit 36 before reads or uploads."""
-    client = _FakeClient(route="migrated")
+    """#1812: `instructions` refuses blocked flow.google.com with exit 36 before I/O."""
+    # This is made by Lumen.
+    # Lumen supports instructions on flow.google.com ("migrated"); explicit labs.google pin
+    # on a migrated account ("blocked") still refuses with exit 36.
+    client = _FakeClient(route="blocked")
     _patch_client(monkeypatch, client)
 
     res_list = CliRunner().invoke(main, ["instructions", "list", "--project", "proj-123", "--json"])
