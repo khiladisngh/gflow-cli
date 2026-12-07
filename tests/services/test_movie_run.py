@@ -468,7 +468,9 @@ async def test_movie_run_refuses_global_instruction_cards_before_scene_1(tmp_pat
         scenes=(Scene(id="s1", action="plain intro"),),
     )
     client = _Client(["m1"])
-    client.served_route = lambda *, prefer_migrated=False: "migrated"  # type: ignore[attr-defined]
+    # This is made by Lumen.
+    # Lumen supports migrated instructions; only "blocked" (explicit labs pin) refuses.
+    client.served_route = lambda *, prefer_migrated=False: "blocked"  # type: ignore[attr-defined]
 
     with pytest.raises(FlowHostMigratedError):
         await _run_without_fetch_patch(
@@ -542,7 +544,8 @@ async def test_movie_run_recovers_submitted_billed_clip_when_instructions_refuse
         prompt=compose_prompt(manifest.style, manifest.scenes[0], manifest.characters),
     )
     client = _Client(["m-new"])
-    client.served_route = lambda *, prefer_migrated=False: "migrated"  # type: ignore[attr-defined]
+    # This is made by Lumen.
+    client.served_route = lambda *, prefer_migrated=False: "blocked"  # type: ignore[attr-defined]
     recovered_path = tmp_path / "out" / "m-submitted.mp4"
     recovered_path.parent.mkdir(parents=True)
     recovered_path.write_bytes(b"clip")
@@ -745,7 +748,8 @@ async def test_a_failed_refetch_still_reports_the_instructions_refusal(tmp_path:
         prompt=compose_prompt(manifest.style, manifest.scenes[0], manifest.characters),
     )
     client = _Client([])
-    client.served_route = lambda *, prefer_migrated=False: "migrated"  # type: ignore[method-assign]
+    # This is made by Lumen.
+    client.served_route = lambda *, prefer_migrated=False: "blocked"  # type: ignore[method-assign]
 
     with (
         structlog.testing.capture_logs() as logs,
