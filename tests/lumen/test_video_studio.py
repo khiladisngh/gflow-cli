@@ -70,7 +70,14 @@ from gflow_cli.cli_video_lumen import (
     validate_video_ref_inputs,
 )
 from gflow_cli.config import Settings
-from gflow_cli.errors import ConfigurationError, CreditCapExceededError, FlowApiError
+from gflow_cli.errors import (
+    ConfigurationError,
+    CreditCapExceededError,
+    FlowApiError,
+    NetworkError,
+    WafRejectionError,
+    WireFormatError,
+)
 
 _PID = "11111111-1111-4111-8111-111111111111"
 _VID_MEDIA = "22222222-2222-4222-8222-222222222222"
@@ -1467,3 +1474,265 @@ async def test_submit_poll_download_unwraps_direct_attempt_ended(
             out_dir=tmp_path,
             output_file=tmp_path / "out.mp4",
         )
+
+
+def _wrb_reply(rpc_id: str, payload: Any) -> str:
+    row = ["wrb.fr", rpc_id, json.dumps(payload), None, None, None, "generic"]
+    return ")]}'\n\n" + json.dumps([row])
+
+
+def _wrb_error_reply(rpc_id: str, reason: str, *, code: int = 7) -> str:
+    err_info = [["type.googleapis.com/google.rpc.ErrorInfo", [reason]]]
+    row = ["wrb.fr", rpc_id, None, None, None, [code, None, err_info], "generic"]
+    return ")]}'\n\n" + json.dumps([row])
+
+
+def _flow_record_wire(
+    media_id: str,
+    workflow_id: str,
+    *,
+    status_cell: list[Any],
+    size_bytes: int | None = None,
+    video_url: str | None = None,
+) -> list[Any]:
+    details: list[Any] = [None] * 14
+    details[8] = status_cell
+    details[13] = size_bytes
+    rec: list[Any] = [media_id, _PID, workflow_id, None, None, details]
+    if video_url is not None:
+        rec.extend([None, [[video_url]]])
+    return rec
+
+
+@pytest.mark.asyncio
+async def test_poll_jwpduf_ignores_status4_stub_with_media_id_and_retries_transient_5xx() -> None:
+    replies = iter(
+        [
+            NetworkError(detail="503", status=503, route="batchexecute:jwpduf"),
+            _wrb_reply(
+                "jwpduf",
+                [_flow_record_wire(_SEG1_MEDIA, _SEG1_WF, status_cell=[4])],
+            ),
+            _wrb_reply(
+                "jwpduf",
+                [_flow_record_wire(_SEG1_MEDIA, _SEG1_WF, status_cell=[2])],
+            ),
+            _wrb_reply(
+                "jwpduf",
+                [
+                    _flow_record_wire(
+                        _SEG1_MEDIA, _SEG1_WF, status_cell=[3], size_bytes=len(_MP4_BYTES)
+                    )
+                ],
+            ),
+        ]
+    )
+
+    async def _fake_read(rpc: str, _payload: object) -> str:
+        assert rpc == "jwpduf"
+        nxt = next(replies)
+        if isinstance(nxt, Exception):
+            raise nxt
+        return nxt
+
+    rec = await lumen_video_studio._poll_jwpduf(
+        _fake_read,
+        _SEG1_MEDIA,
+        alt_id=_SEG1_WF,
+        timeout_s=5.0,
+        interval_s=0.0,
+    )
+    assert rec.is_done
+    assert rec.workflow_id == _SEG1_MEDIA
+    assert rec.media_id == _SEG1_WF
+
+
+@pytest.mark.asyncio
+async def test_poll_jwpduf_non_transient_403_fails_immediately_and_waf_raises() -> None:
+    async def _forbidden(_rpc: str, _payload: object) -> str:
+        raise NetworkError(detail="403", status=403, route="batchexecute:jwpduf")
+
+    with pytest.raises(NetworkError, match="403"):
+        await lumen_video_studio._poll_jwpduf(
+            _forbidden, _SEG1_MEDIA, timeout_s=5.0, interval_s=0.0
+        )
+
+    async def _waf(_rpc: str, _payload: object) -> str:
+        return _wrb_error_reply("jwpduf", "PUBLIC_ERROR_UNUSUAL_ACTIVITY")
+
+    with pytest.raises(WafRejectionError) as exc_info:
+        await lumen_video_studio._poll_jwpduf(_waf, _SEG1_MEDIA, timeout_s=5.0, interval_s=0.0)
+    assert exc_info.value.charged == "maybe"
+    assert exc_info.value.next_action == "reconcile"
+
+
+@pytest.mark.parametrize(
+    ("reason", "expected_charged", "expected_next_action"),
+    [
+        ("PUBLIC_ERROR_UNSAFE_GENERATION", "no", "fix_input"),
+        ("PUBLIC_ERROR_SPEECH_EDIT", "no", "fix_input"),
+        ("INTERNAL_TRANSIENT_RENDER_FAILURE", "maybe", "reconcile"),
+    ],
+)
+def test_emit_direct_video_result_failure_never_reports_charged_unknown(
+    capsys: pytest.CaptureFixture[str],
+    reason: str,
+    expected_charged: str,
+    expected_next_action: str,
+) -> None:
+    record = GenerationRecord(
+        workflow_id=_SEG1_MEDIA,
+        project_id=_PID,
+        media_id=_SEG1_WF,
+        status=4,
+        error_code=3 if expected_charged == "no" else 13,
+        error_message=reason,
+    )
+    res = lumen_video_studio._video_result_from_record(
+        record, local_path=None, project_id=_PID, quoted_credits=30
+    )
+    assert res.status.failure_reasons == (reason,)
+    with pytest.raises(SystemExit) as exc_info:
+        _emit_direct_video_result(
+            "video edit", res, prompt="fix collar", is_json=True, output_format="json"
+        )
+    assert exc_info.value.code == 1
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["status"] == "failed"
+    assert payload["media_id"] == _SEG1_MEDIA
+    assert payload["workflow_id"] == _SEG1_WF
+    assert payload["operation_id"] == _SEG1_MEDIA
+    assert payload["generation_status"] == "MEDIA_GENERATION_STATUS_FAILED"
+    assert payload["failure_reasons"] == [reason]
+    assert payload["charged"] == expected_charged
+    assert payload["next_action"] == expected_next_action
+    assert payload["quoted_credits"] == 30
+
+
+@pytest.mark.asyncio
+async def test_video_edit_jips6_direct_http_e2e_survives_status4_stub_and_records_accepted(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def _fake_shell(*_a: Any, **_kw: Any) -> Any:
+        return type(
+            "Shell",
+            (),
+            {"at": "tok", "bl": "bl", "fsid": "sid", "origin": "https://flow.google.com"},
+        )()
+
+    async def _fake_headers(*_a: Any, **_kw: Any) -> dict[str, str]:
+        return {}
+
+    class _Tok:
+        async def mint(self, _action: str) -> str:
+            return "tok"
+
+    monkeypatch.setattr(lumen_video_studio, "_shell", _fake_shell)
+    monkeypatch.setattr(lumen_video_studio, "_session_headers", _fake_headers)
+
+    poll_n = 0
+
+    def _ok_handler(request: httpx.Request) -> httpx.Response:
+        nonlocal poll_n
+        if request.url.host == "flow-content.google":
+            return httpx.Response(200, content=_MP4_BYTES)
+        rpc_id = request.url.params.get("rpcids", "")
+        if rpc_id == "jIps6":
+            rec = _flow_record_wire(_SEG1_MEDIA, _SEG1_WF, status_cell=[6])
+            return httpx.Response(200, text=_wrb_reply("jIps6", [rec]))
+        if rpc_id == "jwpduf":
+            poll_n += 1
+            if poll_n == 1:
+                return httpx.Response(
+                    200,
+                    text=_wrb_reply(
+                        "jwpduf", [_flow_record_wire(_SEG1_MEDIA, _SEG1_WF, status_cell=[4])]
+                    ),
+                )
+            return httpx.Response(
+                200,
+                text=_wrb_reply(
+                    "jwpduf",
+                    [
+                        _flow_record_wire(
+                            _SEG1_MEDIA, _SEG1_WF, status_cell=[3], size_bytes=None
+                        )
+                    ],
+                ),
+            )
+        if rpc_id == "as29s":
+            url = f"https://flow-content.google/video/{_SEG1_MEDIA}?Expires=1&Signature=ok"
+            return httpx.Response(
+                200,
+                text=_wrb_reply(
+                    "as29s",
+                    [
+                        _flow_record_wire(
+                            _SEG1_MEDIA,
+                            _SEG1_WF,
+                            status_cell=[3],
+                            size_bytes=len(_MP4_BYTES),
+                            video_url=url,
+                        )
+                    ],
+                ),
+            )
+        raise AssertionError(f"Unexpected request: {request.url}")
+
+    ctx = lumen_video_studio._RuntimeCtx(
+        profile_dir=tmp_path,
+        project_id=_PID,
+        settings=lumen_video_studio.get_settings(),
+        page=cast("Any", object()),
+        tokens=cast("Any", _Tok()),
+        http_transport=httpx.MockTransport(_ok_handler),
+    )
+    out_file = tmp_path / "edited.mp4"
+    record, local_path = await lumen_video_studio._submit_poll_download_video(
+        ctx,
+        rpc_id="jIps6",
+        noun="video edit",
+        payload=[[[None]], [None] * 11],
+        out_dir=tmp_path,
+        output_file=out_file,
+        poll_timeout_s=5.0,
+        poll_interval_s=0.0,
+    )
+    assert poll_n == 2
+    assert record.is_done
+    assert local_path == out_file and out_file.read_bytes() == _MP4_BYTES
+
+    def _broken_as29s_handler(request: httpx.Request) -> httpx.Response:
+        rpc_id = request.url.params.get("rpcids", "")
+        if rpc_id == "jIps6":
+            rec = _flow_record_wire(_SEG1_MEDIA, _SEG1_WF, status_cell=[6])
+            return httpx.Response(200, text=_wrb_reply("jIps6", [rec]))
+        if rpc_id == "jwpduf":
+            done = _flow_record_wire(
+                _SEG1_MEDIA, _SEG1_WF, status_cell=[3], size_bytes=len(_MP4_BYTES)
+            )
+            return httpx.Response(200, text=_wrb_reply("jwpduf", [done]))
+        if rpc_id == "as29s":
+            return httpx.Response(200, text=_wrb_reply("as29s", []))
+        raise AssertionError(f"Unexpected request: {request.url}")
+
+    bad_ctx = lumen_video_studio._RuntimeCtx(
+        profile_dir=tmp_path,
+        project_id=_PID,
+        settings=lumen_video_studio.get_settings(),
+        page=cast("Any", object()),
+        tokens=cast("Any", _Tok()),
+        http_transport=httpx.MockTransport(_broken_as29s_handler),
+    )
+    with pytest.raises(WireFormatError) as err_info:
+        await lumen_video_studio._submit_poll_download_video(
+            bad_ctx,
+            rpc_id="jIps6",
+            noun="video edit",
+            payload=[[[None]], [None] * 11],
+            out_dir=tmp_path,
+            output_file=tmp_path / "missing.mp4",
+            poll_timeout_s=5.0,
+            poll_interval_s=0.0,
+        )
+    assert err_info.value.completed_media_ids == [_SEG1_MEDIA]

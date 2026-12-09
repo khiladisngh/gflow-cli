@@ -40,12 +40,20 @@ from dataclasses import dataclass
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Literal, cast
 
+from gflow_cli._errors.flow_api import CONTENT_SAFETY_REASONS
+from gflow_cli.api.refusal import unusual_activity_refusal
+from gflow_cli.api.transports.batchexecute import (
+    UNUSUAL_ACTIVITY_REASON,
+    GenerationRecord,
+    rpc_errors,
+)
 from gflow_cli.api.transports.frame_builder import build_rpc_body, centred_crop
-from gflow_cli.api.video import VideoModel
+from gflow_cli.api.video import VideoModel, VideoResult, VideoStatus
 from gflow_cli.errors import ConfigurationError
 
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
+    from pathlib import Path
 
 # ---------------------------------------------------------------------------
 # Verified RPC IDs, wire enums, and protocol constants
@@ -1668,6 +1676,119 @@ def _extract_legacy_camera_enum(row: list[Any], gen_info: list[Any] | None) -> i
     return None
 
 
+#: Flow jwpduf status code for an unready/stub generation record (no error_code -> pending).
+STUB_POLL_STATUS = 4
+
+#: Terminal jwpduf refusal reasons where Flow rejects input/policy at 0 credits before rendering.
+TERMINAL_NO_CREDIT_REASONS: frozenset[str] = CONTENT_SAFETY_REASONS | frozenset(
+    {
+        "PUBLIC_ERROR_SPEECH_EDIT",
+        "PUBLIC_ERROR_AUDIO_GENERATION",
+        "PUBLIC_ERROR_INPUT_IMAGE",
+        "PUBLIC_ERROR_MINOR_IN_MEDIA",
+    }
+)
+
+
+def is_terminal_poll_record(record: GenerationRecord) -> bool:
+    """Return True when ``record`` reached a terminal done or true failure state.
+
+    Ignores status-4 unready/stub records when ``error_code is None`` even if ``rec[2]`` is set,
+    preventing ``jwpduf`` from aborting active server-side renders on poll #1.
+    """
+    if record.is_done:
+        return True
+    return record.is_failed and (record.error_code is not None or record.status != STUB_POLL_STATUS)
+
+
+def raise_if_refusal_frame(text: str, rpc_id: str, what: str) -> None:
+    """Raise ``WafRejectionError`` (charged='maybe', reconcile) on unusual-activity poll frames."""
+    if any(
+        err.rpcid == rpc_id and UNUSUAL_ACTIVITY_REASON in err.reasons for err in rpc_errors(text)
+    ):
+        raise unusual_activity_refusal(
+            f"Flow refused {what}: {UNUSUAL_ACTIVITY_REASON}",
+            route=f"batchexecute:{rpc_id}",
+            charged="maybe",
+            next_action="reconcile",
+        )
+
+
+def classify_direct_video_failure(status: VideoStatus) -> tuple[str, str]:
+    """Return ``(charged, next_action)`` for a failed direct Flow video status."""
+    reasons = list(status.failure_reasons)
+    if any(
+        reason in TERMINAL_NO_CREDIT_REASONS or reason.startswith("PUBLIC_ERROR_UNSAFE_")
+        for reason in reasons
+    ):
+        return "no", "fix_input"
+    msg = (status.error_message or "").upper()
+    if any(reason in msg for reason in TERMINAL_NO_CREDIT_REASONS) or "PUBLIC_ERROR_UNSAFE_" in msg:
+        return "no", "fix_input"
+    return "maybe", "reconcile"
+
+
+def video_result_from_record(
+    record: GenerationRecord,
+    *,
+    local_path: Path | None,
+    project_id: str,
+    quoted_credits: int | None = None,
+) -> VideoResult:
+    """Build a :class:`VideoResult` from a ``jwpduf`` :class:`GenerationRecord`."""
+    # batchexecute GenerationRecord puts rec[0] (Zzl0ze media_id) in .workflow_id
+    # and rec[2] (Zzl0ze workflow_id) in .media_id; align with Zzl0ze / media list.
+    reasons = (record.error_message,) if (not record.is_done and record.error_message) else ()
+    return VideoResult(
+        status=VideoStatus(
+            media_id=record.workflow_id,
+            status=(
+                "MEDIA_GENERATION_STATUS_SUCCESSFUL"
+                if record.is_done
+                else "MEDIA_GENERATION_STATUS_FAILED"
+            ),
+            failure_reasons=reasons,
+            error_message=None if record.is_done else record.failure_message,
+        ),
+        local_path=local_path,
+        project_id=project_id,
+        flow_operation_id=record.workflow_id,
+        workflow_id=record.media_id,
+        quoted_credits=quoted_credits,
+        transport="direct_http",
+    )
+
+
+def direct_video_json_payload(command: str, result: VideoResult, *, prompt: str) -> dict[str, Any]:
+    """Serialize direct studio video result for ``--json`` with explicit charge/failure fields."""
+    st = result.status
+    succeeded = st.succeeded
+    payload: dict[str, Any] = {
+        "status": "ok" if succeeded else "failed",
+        "command": command,
+        "transport": result.transport,
+        "project_id": result.project_id,
+        "media_id": st.media_id,
+        "workflow_id": result.workflow_id,
+        "generation_status": st.status,
+        "succeeded": succeeded,
+        "local_path": str(result.local_path) if result.local_path else None,
+        "prompt": prompt,
+        "failure_reasons": list(st.failure_reasons),
+        "error": st.error_message,
+        "error_message": st.error_message,
+    }
+    if result.quoted_credits is not None:
+        payload["quoted_credits"] = result.quoted_credits
+    if not succeeded:
+        charged, next_action = classify_direct_video_failure(st)
+        payload["charged"] = charged
+        payload["next_action"] = next_action
+        if st.media_id:
+            payload["operation_id"] = st.media_id
+    return payload
+
+
 __all__ = [
     "CAMERA_MOTION_CHOICES",
     "CAMERA_MOTION_PRESETS",
@@ -1680,7 +1801,9 @@ __all__ = [
     "REFERENCES_RPC",
     "START_END_FRAMES_RPC",
     "START_FRAME_RPC",
+    "STUB_POLL_STATUS",
     "T2V_RPC",
+    "TERMINAL_NO_CREDIT_REASONS",
     "VIDEO_ASPECT_WIRE",
     "VIDEO_FAMILY_BY_MODEL",
     "VIDEO_RESOLUTION_WIRE",
@@ -1704,16 +1827,21 @@ __all__ = [
     "build_video_extend_payload",
     "build_video_prompt_document",
     "camera_presets_payload",
+    "classify_direct_video_failure",
     "compose_camera_prompt",
     "decode_camera_preset_enum",
+    "direct_video_json_payload",
     "encode_video_rpc_body",
     "extract_at_mentions",
     "frame_crop_for_video",
+    "is_terminal_poll_record",
     "parse_htrjv_default_video_family",
     "parse_htrjv_video_usages",
     "parse_video_metadata_from_row",
+    "raise_if_refusal_frame",
     "resolve_camera_motion",
     "resolve_camera_position",
     "sanitize_wire_preview",
     "select_video_usage_and_quote",
+    "video_result_from_record",
 ]
