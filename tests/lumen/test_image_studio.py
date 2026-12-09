@@ -976,5 +976,88 @@ class TestImageStudioCli:
         assert r2.exit_code == 2
         assert "at most 3" in r2.output
 
+    def test_should_use_lumen_studio_direct_supports_nano3_non_portrait(self) -> None:
+        from gflow_cli.api.image import Aspect, GenerateImageRequest, Model
+        from gflow_cli.api.transports.direct_http import DirectHttpTransport
+
+        fake_client = MagicMock()
+        fake_client.transport = MagicMock(spec=DirectHttpTransport)
+
+        with patch.object(mod, "get_settings", return_value=MagicMock(flow_host="auto")):
+            # Landscape / multi-output NB3 falls outside direct_can_serve -> Lumen studio ogiZ0b
+            assert mod.should_use_lumen_studio_direct(
+                fake_client,
+                GenerateImageRequest(
+                    prompt="city rain",
+                    aspect=Aspect.LANDSCAPE,
+                    model=Model.BELUGA_THINKING_MED,
+                ),
+            )
+            # Portrait count-1 NB3 goes through upstream direct_can_serve when no Lumen extras exist
+            assert not mod.should_use_lumen_studio_direct(
+                fake_client,
+                GenerateImageRequest(
+                    prompt="city rain",
+                    aspect=Aspect.PORTRAIT,
+                    model=Model.BELUGA_THINKING_MED,
+                ),
+            )
+
+    @pytest.mark.asyncio
+    async def test_edit_image_nano3_zero_credits_and_default_stays_nano2(
+        self, tmp_path: Path
+    ) -> None:
+        assert mod.ImageEditRequest(target=_MEDIA_A).model is Model.NARWHAL
+
+        final_id = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+        out_dir = tmp_path / "out"
+        out_dir.mkdir(parents=True, exist_ok=True)
+        saved_file = out_dir / "edited.png"
+        saved_file.write_bytes(_make_png(16, 16))
+
+        fake_client = MagicMock()
+        fake_client.__aenter__ = AsyncMock(return_value=fake_client)
+        fake_client.__aexit__ = AsyncMock(return_value=None)
+        fake_gen = GeneratedImage(
+            media_name=final_id,
+            workflow_id=_WF_A,
+            seed=11,
+            prompt="warm coat",
+            model_name_type=None,
+            aspect_ratio="IMAGE_ASPECT_RATIO_PORTRAIT",
+            fife_url=_SIGNED_URL,
+            dimensions=(768, 1376),
+        )
+        req = mod.ImageEditRequest(
+            target=_MEDIA_A,
+            project_id=_PID,
+            prompt="change jacket to wool coat",
+            model=Model.BELUGA_THINKING_MED,
+            out_dir=out_dir,
+        )
+        with (
+            patch("gflow_cli.api.client.FlowApiClient", return_value=fake_client),
+            patch.object(
+                mod,
+                "resolve_remote_image_target",
+                AsyncMock(
+                    return_value=mod.ResolvedRemoteImage(
+                        media_id=_MEDIA_A,
+                        workflow_id=_WF_A,
+                        project_id=_PID,
+                        display_name="Hero",
+                        width=768,
+                        height=1376,
+                    )
+                ),
+            ),
+            patch.object(mod, "_send_studio_ogiz0b", AsyncMock(return_value=[fake_gen])),
+            patch.object(mod, "_download_verified_output", AsyncMock(return_value=saved_file)),
+        ):
+            res = await mod.edit_image(tmp_path, req)
+
+        assert res.model == "BELUGA_THINKING_MED"
+        assert res.charged == "no"
+
 
 # This is made by Lumen. (end)

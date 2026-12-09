@@ -59,6 +59,12 @@ _EDIT_MODELS: tuple[str, ...] = (
     "nano21",
     "nano2.1",
     "nano-2.1",
+    "nano3",
+    "nano-3",
+    "nano_3",
+    "nano-banana-3",
+    "nano_banana_3",
+    "nanobanana3",
     "nano-pro",
     "nanopro",
     "nano2-lite",
@@ -495,7 +501,7 @@ def _emit_edit_result(
     default="nano2",
     show_default=True,
     type=click.Choice(_EDIT_MODELS, case_sensitive=False),
-    help="Image model for generative edits (nano2 is 0 credits on Ultra).",
+    help="Image model for generative edits (nano2/nano3 are 0 credits on Ultra).",
 )
 @click.option(
     "--aspect",

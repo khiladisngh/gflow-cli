@@ -36,6 +36,33 @@ if TYPE_CHECKING:
     from collections.abc import Sequence
 
 DEFAULT_BATCH_MODEL = "Nano Banana 2.1"
+_AGENT_MODEL_ALIAS_LABELS: dict[str, str] = {
+    "nano2": "Nano Banana 2.1",
+    "nano21": "Nano Banana 2.1",
+    "nano2.1": "Nano Banana 2.1",
+    "nano-2.1": "Nano Banana 2.1",
+    "narwhal": "Nano Banana 2.1",
+    "beluga": "Nano Banana 2.1",
+    "nano3": "Nano Banana 3",
+    "nano-3": "Nano Banana 3",
+    "nano_3": "Nano Banana 3",
+    "nano-banana-3": "Nano Banana 3",
+    "nano_banana_3": "Nano Banana 3",
+    "nanobanana3": "Nano Banana 3",
+    "beluga_thinking_med": "Nano Banana 3",
+    "beluga-thinking-med": "Nano Banana 3",
+    "nano-pro": "Nano Banana Pro",
+    "nanopro": "Nano Banana Pro",
+    "gem_pix_2": "Nano Banana Pro",
+    "nano2-lite": "Nano Banana 2 Lite",
+    "harbor_seal": "Nano Banana 2 Lite",
+}
+
+
+def _resolve_agent_model_label(model: str) -> str:
+    """Map CLI aliases (such as ``nano3``) to Flow Agent's natural-language model labels."""
+    cleaned = " ".join(model.strip().split())
+    return _AGENT_MODEL_ALIAS_LABELS.get(cleaned.lower(), cleaned) or DEFAULT_BATCH_MODEL
 DEFAULT_CHUNK_SIZE = 4
 MIN_CHUNK_SIZE = 1
 MAX_CHUNK_SIZE = 8
@@ -573,9 +600,10 @@ def build_chunk_prompt(
 ) -> str:
     """Build a structured Flow Agent prompt requesting exactly ``N`` distinct images."""
     count = len(items)
-    models = [item.model or default_model for item in items]
+    default_label = _resolve_agent_model_label(default_model)
+    models = [_resolve_agent_model_label(item.model) if item.model else default_label for item in items]
     aspects = [item.aspect_ratio or default_aspect for item in items]
-    common_model = models[0] if len(set(models)) == 1 else default_model
+    common_model = models[0] if len(set(models)) == 1 else default_label
     common_aspect = aspects[0] if len(set(aspects)) == 1 else default_aspect
 
     header_parts = [
@@ -588,7 +616,7 @@ def build_chunk_prompt(
     ]
     lines: list[str] = [" ".join(header_parts), ""]
     for idx, item in enumerate(items, start=1):
-        item_model = item.model or default_model
+        item_model = _resolve_agent_model_label(item.model) if item.model else default_label
         item_aspect = item.aspect_ratio or default_aspect
         overrides: list[str] = []
         if item_model != common_model:
@@ -608,7 +636,7 @@ def build_per_item_prompt(
     default_aspect: str | None = None,
 ) -> str:
     """Build a single-item Flow Agent prompt preserving ``{ref}`` and ``@Character`` mentions."""
-    model = item.model or default_model
+    model = _resolve_agent_model_label(item.model or default_model)
     aspect = item.aspect_ratio or default_aspect
     aspect_clause = f" in aspect ratio {aspect}" if aspect else ""
     return (
