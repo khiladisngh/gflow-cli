@@ -601,7 +601,9 @@ def build_chunk_prompt(
     """Build a structured Flow Agent prompt requesting exactly ``N`` distinct images."""
     count = len(items)
     default_label = _resolve_agent_model_label(default_model)
-    models = [_resolve_agent_model_label(item.model) if item.model else default_label for item in items]
+    models = [
+        _resolve_agent_model_label(item.model) if item.model else default_label for item in items
+    ]
     aspects = [item.aspect_ratio or default_aspect for item in items]
     common_model = models[0] if len(set(models)) == 1 else default_label
     common_aspect = aspects[0] if len(set(aspects)) == 1 else default_aspect
