@@ -431,7 +431,7 @@ async def test_direct_scotty_error_statuses_do_not_fallback(
             http_transport=httpx.MockTransport(handler),
         )
     if status_code == 403:
-        from gflow_cli.api.transports._mc_common import upload_terms_remediation
+        from gflow_cli.api.transports._mc_upload_consent import upload_terms_remediation
 
         assert (getattr(caught.value, "remediation_hint", "") or "") == upload_terms_remediation(
             "video"
