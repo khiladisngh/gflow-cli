@@ -98,15 +98,15 @@ gflow image generate "<prompt>" [--ref ...] [--character ...] [-i ...] [...]  # 
 gflow image edit <media-or-wf-uuid|path> --project ID [--prompt TEXT] \
                  [--mask MASK.png] [--erase] [--annotate OVERLAY.png] \
                  [--crop X,Y,W,H | --crop-aspect RATIO] [--ref PATH_OR_UUID]... \
-                 [--character ID_OR_NAME]... [-i TEXT]... [--model nano2|nano-pro|nano2-lite] \
+                 [--character ID_OR_NAME]... [-i TEXT]... [--model nano2|nano3|nano-pro|nano2-lite] \
                  [--aspect 9:16|16:9|1:1|4:3|3:4] [-n 1..4] [--thinking-level low|medium|high] \
                  [--out DIR | --out-file FILE] [--profile NAME] [-o table|json|id] [--json]
-                 # flow.google.com in-editor editing: server-side crop via sAVZzc (0 credits), generative edits via ogiZ0b (type=2 base image, 0 credits on nano2), masked inpainting/erase & RGBA annotation overlays via hidden maseQ upload; zero signed URLs in output; magic-byte verified downloads
-gflow image upscale <mediaId> --scale {2k|4k} [--project ID] [--out DIR] [--json]  # 4K is Ultra-only
-gflow image upscale-batch [MEDIA_ID ...] [--ids-file FILE] --scale {2k|4k} --project ID \
+                 # flow.google.com in-editor editing: server-side crop via sAVZzc (0 credits), generative edits via ogiZ0b (type=2 base image, 0 credits on nano2/nano3), masked inpainting/erase & RGBA annotation overlays via hidden maseQ upload; zero signed URLs in output; magic-byte verified downloads
+gflow image upscale <mediaId> --scale {2k|4k|8k} [--project ID] [--out DIR] [--json]  # 4K/8K are Ultra-only (0 credits)
+gflow image upscale-batch [MEDIA_ID ...] [--ids-file FILE] --scale {2k|4k|8k} --project ID \
                           [--out DIR] [--concurrency 1..6] [--overwrite] \
                           [--transport direct_http|ui_automation] [--profile NAME] [-o table|json|id] [--json]
-                          # single-session concurrent direct SPrCad 2K/4K batch upscaling (0 credits; 4K Ultra-only) with automatic same-browser UI fallback and cached-file skip
+                          # single-session concurrent direct SPrCad 2K/4K/8K batch upscaling (0 credits; 4K/8K Ultra-only) with automatic same-browser UI fallback and cached-file skip
 gflow image batch <manifest.tsv|manifest.json> [--project ID] [--ref PATH_OR_UUID]... \
                   [--character ID_OR_NAME]... [-i TEXT]... [-n 1..4] [--aspect ...] [--out DIR]
                   # shared project, up to 5 prompts; runs via direct ogiZ0b on flow.google.com; refuses per-row ref fields in manifest (exit 11)
@@ -270,11 +270,11 @@ gflow agent say "<prompt>" --project ID [--thread THREAD_ID] [--ref PATH_OR_UUID
                 [--profile NAME] [-o table|json|id] [--json]  # sends an Agent turn via WebChannel with {ref}/{refN} & @Character mentions, returns before/after Zzl0ze workspace diff; credit gates are refused by default (0 credits unless --approve-spend --max-credits N is passed)
 gflow agent batch --project ID (--file MANIFEST.json|toml | --prompt "<text>"...) \
                   [--mode auto|single-turn|per-item] [--chunk-size 1..8] [--thread THREAD_ID] \
-                  [--separate-threads] [--model "Nano Banana 2.1"] [--aspect 16:9|9:16|1:1] \
+                  [--separate-threads] [--model "Nano Banana 2.1"|nano3] [--aspect 16:9|9:16|1:1] \
                   [--ref PATH_OR_UUID]... [--character NAME_OR_ID]... [--out DIR] \
                   [--rename-outputs] [--collection NAME_OR_ID] [--trash-unmatched] \
                   [--approve-spend --max-credits N] [--timeout 240] [--report FILE.json] \
-                  [--profile NAME] [-o table|json|id] [--json]  # multi-image Flow Agent batch workflow with optimal prompt-matched downloads, automated rename/collection/trash housekeeping, and fail-closed cumulative credit guarding (0 credits default on Nano Banana 2.1)
+                  [--profile NAME] [-o table|json|id] [--json]  # multi-image Flow Agent batch workflow with optimal prompt-matched downloads, automated rename/collection/trash housekeeping, and fail-closed cumulative credit guarding (0 credits default on Nano Banana 2.1; also accepts "Nano Banana 3" / nano3)
 gflow agent thread list --project ID [--limit N] [--profile NAME] [-o table|json|id] [--json]  # paginated list of Agent threads via mrlkwd
 gflow agent thread show <thread-id> --project ID [--profile NAME] [-o table|json|id] [--json]  # full turn history, mentions/refs, permission gates, actions, and generated media/workflow IDs via GN0Bre (zero signed URLs)
 gflow agent thread rename <thread-id> "<title>" --project ID [--profile NAME] [-o table|json|id] [--json]  # renames an Agent thread via TunYMc

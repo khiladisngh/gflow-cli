@@ -772,7 +772,7 @@ def should_use_lumen_studio_direct(
         or req.reference_entity_names
         or req.instructions
         or req.thinking_level is not None
-        or req.model in (Model.GEM_PIX_2, Model.HARBOR_SEAL)
+        or req.model in (Model.GEM_PIX_2, Model.HARBOR_SEAL, Model.BELUGA_THINKING_MED)
     )
 
 
@@ -1444,7 +1444,11 @@ async def edit_image(
             model=request.model.value,
             aspect=request.aspect.value if request.aspect is not None else "original",
             images=items,
-            charged="no" if request.model is Model.NARWHAL else "yes",
+            charged=(
+                "no"
+                if request.model in (Model.NARWHAL, Model.BELUGA_THINKING_MED)
+                else "yes"
+            ),
         )
 
 

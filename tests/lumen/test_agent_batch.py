@@ -928,3 +928,16 @@ def test_cli_agent_batch_json_id_table_report_and_cp1252(
     assert "completed" in res_tbl.output
     assert _MID_1 in res_tbl.output
     assert _MID_2 in res_tbl.output
+
+
+def test_agent_batch_normalizes_nano3_cli_alias() -> None:
+    single = [lumen_agent_batch.AgentBatchItem(id="one", prompt="Neon rain alley")]
+    chunk = lumen_agent_batch.build_chunk_prompt(single, default_model="nano3", default_aspect="9:16")
+    assert 'Use image model "Nano Banana 3" and aspect ratio 9:16' in chunk
+    per_item = lumen_agent_batch.build_per_item_prompt(
+        lumen_agent_batch.AgentBatchItem(id="two", prompt="Wet rooftop", model="nano-banana-3"),
+        default_model="Nano Banana 2.1",
+        default_aspect="9:16",
+    )
+    assert 'Generate 1 image using image model "Nano Banana 3"' in per_item
+
