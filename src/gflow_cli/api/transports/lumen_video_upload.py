@@ -51,7 +51,8 @@ from gflow_cli.api.client import FlowApiClient
 from gflow_cli.api.flow_wire import WireFallbackReason, WireReadUnavailable
 from gflow_cli.api.transports import lumen_media
 from gflow_cli.api.transports._lumen_video_wire import parse_video_metadata_from_row
-from gflow_cli.api.transports._mc_common import UUID_RE, upload_terms_remediation
+from gflow_cli.api.transports._mc_common import UUID_RE
+from gflow_cli.api.transports._mc_upload_consent import upload_terms_remediation
 from gflow_cli.api.transports._mc_upload_video import video_upload_timeout_s
 from gflow_cli.config import Settings, get_settings
 from gflow_cli.errors import (
