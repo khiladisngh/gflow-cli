@@ -23,27 +23,16 @@ from __future__ import annotations
 
 import asyncio
 import random
-import time
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, cast
 
-import httpx
 import structlog
 
-from gflow_cli.api import flow_wire
 from gflow_cli.api.client import FlowApiClient
 from gflow_cli.api.credit_cap import enforce_credit_cap
-from gflow_cli.api.submit_policy import (
-    Accepted,
-    DirectAttemptEnded,
-    Indeterminate,
-    NotSent,
-    RefusedNotBilled,
-    classify_reply,
-    not_sent,
-)
+from gflow_cli.api.submit_policy import DirectAttemptEnded, Indeterminate, NotSent
 from gflow_cli.api.transports import (
     lumen_image_edit,
     lumen_media,
@@ -51,13 +40,20 @@ from gflow_cli.api.transports import (
     lumen_scene_extend,
 )
 from gflow_cli.api.transports._common import recoverable_clip_hint
+from gflow_cli.api.transports._lumen_video_poll import (
+    _RECONCILE_HINT,
+    _fetch_verified_mp4,
+    _inject_recaptcha_token,
+    _LumenVideoSubmitAttempt,
+    _parse_submit_record,
+    _poll_jwpduf,
+    _write_video_file,
+)
 from gflow_cli.api.transports._lumen_video_wire import (
     CAMERA_WIRE_STATUS,
     EDIT_VIDEO_RPC,
     EXTEND_VIDEO_RPC,
-    POLL_VIDEO_RPC,
     VIDEO_SEED_UNSUPPORTED_NOTE,
-    VIDEO_WRITE_RPCS,
     CameraPreset,
     ExtendChainStudioResult,
     ExtendSegmentItem,
@@ -86,58 +82,37 @@ from gflow_cli.api.transports._lumen_video_wire import (
     resolve_camera_position,
     sanitize_wire_preview,
     select_video_usage_and_quote,
+    video_result_from_record,
 )
-from gflow_cli.api.transports._mc_common import _submit_refusal
 from gflow_cli.api.transports._mc_upload_video import upload_video_for_mention
-from gflow_cli.api.transports._ui_common import _is_allowed_download_host
-from gflow_cli.api.transports.batchexecute import (
-    GenerationRecord,
-    generation_record,
-    parse_frames,
-)
-from gflow_cli.api.transports.direct_http._gateway import (
-    _CONNECT_ERRORS,
-    _client,
-    _first_line,
-    _post_request,
-)
+from gflow_cli.api.transports.batchexecute import GenerationRecord
+from gflow_cli.api.transports.direct_http._gateway import _client, _post_request
 from gflow_cli.api.transports.direct_http._mint import PageTokenSource
-from gflow_cli.api.transports.direct_http._parse import (
-    existing_record,
-    failed_record,
-    original_video_url,
-)
 from gflow_cli.api.transports.direct_http._session import _session_headers, _shell
 from gflow_cli.api.transports.direct_http._transport import DirectHttpTransport
 from gflow_cli.api.transports.frame_builder import build_rpc_body
-from gflow_cli.api.transports.migrated_recover import _verify
 from gflow_cli.api.transports.ui_automation import UiAutomationTransport
 from gflow_cli.api.video import (
     MAX_EDIT_REFERENCE_IMAGES,
     VideoModel,
     VideoResult,
     VideoStarted,
-    VideoStatus,
     is_media_uuid,
 )
 from gflow_cli.api.video_extend import MAX_EXTEND_REFERENCE_IMAGES
 from gflow_cli.config import Settings, get_settings
 from gflow_cli.errors import (
     ConfigurationError,
-    ContentPolicyError,
     FlowApiError,
-    GFlowError,
-    MediaDownloadError,
     NetworkError,
-    TransportTimeoutError,
     WireFormatError,
 )
 from gflow_cli.services.video_assembly import assemble_videos
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable, Sequence
-    from types import TracebackType
+    from collections.abc import Sequence
 
+    import httpx
     from playwright.async_api import Page
 
     from gflow_cli.api.submit_policy import RecaptchaTokenSource
@@ -149,12 +124,7 @@ log = structlog.get_logger(__name__)
 _GRPC_NOT_FOUND = 5
 _POLL_TIMEOUT_S = 600.0
 _POLL_INTERVAL_S = 5.0
-_DOWNLOAD_TIMEOUT_S = 180.0
 _DRY_RUN_PLACEHOLDER = "<pending-recaptcha>"
-_RECONCILE_HINT = (
-    "Flow may have accepted this video request before the error, so gflow did not resend "
-    "it. Check the project in Flow for the new clip before running the command again."
-)
 
 
 def _as_list(node: object) -> list[Any] | None:
@@ -186,109 +156,6 @@ class _RuntimeCtx:
     page: Page | None = None
     tokens: RecaptchaTokenSource | None = None
     http_transport: httpx.AsyncBaseTransport | None = None
-
-
-# ---------------------------------------------------------------------------
-# Phase-tracked batchexecute attempt for Lumen's 6 verified video write RPCs
-# (keeps upstream direct_http._gateway.WRITE_RPCIDS completely untouched!)
-# ---------------------------------------------------------------------------
-
-
-# This is made by Lumen.
-class _LumenVideoSubmitAttempt:
-    """Phase-tracked billed write attempt for ``VIDEO_WRITE_RPCS`` (never resends post-send)."""
-
-    def __init__(
-        self, rpc_id: str, noun: str, profile_dir: Path, token_source: RecaptchaTokenSource
-    ) -> None:
-        if rpc_id not in VIDEO_WRITE_RPCS:
-            raise ValueError(f"Refusing to build submit attempt for unverified RPC {rpc_id!r}.")
-        self.rpc_id = rpc_id
-        self.noun = noun
-        self.sent = False
-        self._profile_dir = profile_dir
-        self._token_source = token_source
-
-    async def __aenter__(self) -> _LumenVideoSubmitAttempt:
-        return self
-
-    async def __aexit__(
-        self,
-        exc_type: type[BaseException] | None,
-        exc: BaseException | None,
-        tb: TracebackType | None,
-    ) -> None:
-        if not self.sent or not isinstance(exc, Exception):
-            return
-        if isinstance(exc, ContentPolicyError):
-            return
-        if isinstance(exc, DirectAttemptEnded) and not isinstance(exc.outcome, NotSent):
-            return
-        outcome = Indeterminate(
-            rpcid=self.rpc_id, cause=f"{type(exc).__name__} ({_first_line(exc)})"
-        )
-        if isinstance(exc, GFlowError):
-            exc.retryable = False
-            log.warning("lumen.video.indeterminate", rpcid=outcome.rpcid, cause=outcome.cause)
-            raise DirectAttemptEnded(outcome, error=exc) from exc
-        cause = outcome.reason if isinstance(outcome, NotSent) else outcome.cause
-        raise DirectAttemptEnded(
-            outcome,
-            error=NetworkError(
-                detail=f"{cause} on a {self.noun}; not resent",
-                status=outcome.status,
-                route=f"batchexecute:{self.rpc_id}",
-                next_action="reconcile",
-                remediation_hint=_RECONCILE_HINT,
-            ),
-        ) from exc
-
-    async def mint(self) -> str:
-        """Mint a ``VIDEO_GENERATION`` reCAPTCHA token before sending."""
-        try:
-            return await self._token_source.mint("VIDEO_GENERATION")
-        except DirectAttemptEnded:
-            raise
-        except Exception as exc:
-            raise not_sent(f"mint_failure:{type(exc).__name__}") from exc
-
-    async def send(self, client: httpx.AsyncClient, request: httpx.Request) -> httpx.Response:
-        """Send the billed write once, classifying Accepted vs RefusedNotBilled vs Indeterminate."""
-        rpcid = request.url.params.get("rpcids", "")
-        if rpcid not in VIDEO_WRITE_RPCS:
-            raise ValueError(f"refusing to send {rpcid!r}: not a verified Lumen video write RPC")
-        try:
-            response = await self._open(client, request)
-        except _CONNECT_ERRORS:
-            try:
-                response = await self._open(client, request)
-            except _CONNECT_ERRORS as exc:
-                raise not_sent(f"connect:{type(exc).__name__}") from exc
-        outcome = classify_reply(rpcid, response.status_code, response.text)
-        if isinstance(outcome, Accepted):
-            return response
-        flow_wire.forget_tokens(self._profile_dir)
-        if isinstance(outcome, RefusedNotBilled):
-            raise DirectAttemptEnded(outcome, error=_submit_refusal(response.text, (rpcid,)))
-        cause = outcome.reason if isinstance(outcome, NotSent) else outcome.cause
-        raise DirectAttemptEnded(
-            outcome,
-            error=NetworkError(
-                detail=f"{cause} on a {self.noun}; not resent",
-                status=outcome.status if isinstance(outcome, Indeterminate) else None,
-                route=f"batchexecute:{rpcid}",
-                next_action="reconcile",
-                remediation_hint=_RECONCILE_HINT,
-            ),
-        )
-
-    async def _open(self, client: httpx.AsyncClient, request: httpx.Request) -> httpx.Response:
-        self.sent = True
-        try:
-            return await client.send(request)
-        except _CONNECT_ERRORS:
-            self.sent = False
-            raise
 
 
 # ---------------------------------------------------------------------------
@@ -707,20 +574,31 @@ async def _submit_poll_download_video(
                 client, _post_request(rpc_id, source, shell, headers, body)
             )
             submitted = _parse_submit_record(rpc_id, response.text)
+            poll_id = submitted.workflow_id or submitted.media_id
+            if not poll_id:
+                raise WireFormatError(
+                    detail=(
+                        f"batchexecute {rpc_id}: submit record carried no workflow_id or media_id"
+                    ),
+                    route=f"batchexecute:{rpc_id}",
+                    next_action="reconcile",
+                    remediation_hint=_RECONCILE_HINT,
+                )
+            attempt.note_accepted(poll_id, recover_hint=recoverable_clip_hint(poll_id))
             log.info(
                 "lumen.video.submitted",
                 rpc_id=rpc_id,
                 status=response.status_code,
-                media_id=submitted.workflow_id,
-                workflow_id=submitted.media_id,
+                media_id=poll_id,
+                workflow_id=submitted.media_id or poll_id,
             )
             if on_started is not None:
                 maybe = on_started(
                     VideoStarted(
-                        media_id=submitted.workflow_id,
+                        media_id=poll_id,
                         project_id=ctx.project_id,
-                        flow_operation_id=submitted.workflow_id,
-                        workflow_id=submitted.media_id,
+                        flow_operation_id=poll_id,
+                        workflow_id=submitted.media_id or poll_id,
                     )
                 )
                 if asyncio.iscoroutine(maybe):
@@ -737,12 +615,16 @@ async def _submit_poll_download_video(
                         status=reply.status_code,
                         route=f"batchexecute:{read_rpc}",
                         next_action="reconcile",
-                        remediation_hint=_RECONCILE_HINT,
+                        remediation_hint=recoverable_clip_hint(poll_id),
                     )
                 return reply.text
 
             record = await _poll_jwpduf(
-                _read, submitted.workflow_id, timeout_s=poll_timeout_s, interval_s=poll_interval_s
+                _read,
+                poll_id,
+                alt_id=submitted.media_id or None,
+                timeout_s=poll_timeout_s,
+                interval_s=poll_interval_s,
             )
             local_path: Path | None = None
             if download and record.is_done:
@@ -767,89 +649,6 @@ async def _submit_poll_download_video(
     return record, local_path
 
 
-def _inject_recaptcha_token(payload: list[object], token: str) -> list[object]:
-    updated = list(payload)
-    if len(updated) >= 2 and isinstance(updated[1], list):
-        ctx = list(cast("list[Any]", updated[1]))
-        if len(ctx) >= 11:
-            ctx[10] = [token, 1]
-        updated[1] = ctx
-    return updated
-
-
-def _parse_submit_record(rpc_id: str, text: str) -> GenerationRecord:
-    payloads = [payload for frame, payload in parse_frames(text) if frame == rpc_id]
-    return generation_record(rpc_id, payloads[0] if payloads else None)
-
-
-async def _poll_jwpduf(
-    read: Callable[[str, object], Awaitable[str]],
-    record_id: str,
-    *,
-    timeout_s: float,
-    interval_s: float,
-) -> GenerationRecord:
-    deadline = time.monotonic() + timeout_s
-    while True:
-        text = await read(POLL_VIDEO_RPC, [None, None, [[record_id]]])
-        record = existing_record(text, POLL_VIDEO_RPC, record_id) or failed_record(
-            text, POLL_VIDEO_RPC, record_id
-        )
-        if record is not None and (record.is_done or record.is_failed):
-            return record
-        if time.monotonic() >= deadline:
-            raise TransportTimeoutError(
-                detail=f"video {record_id} did not finish after {timeout_s:.0f}s of jwpduf",
-                route=f"batchexecute:{POLL_VIDEO_RPC}",
-                next_action="reconcile",
-                remediation_hint=_RECONCILE_HINT,
-            )
-        await asyncio.sleep(interval_s)
-
-
-async def _fetch_verified_mp4(
-    client: httpx.AsyncClient,
-    read: Callable[[str, object], Awaitable[str]],
-    record: GenerationRecord,
-) -> bytes:
-    text = await read("as29s", [record.workflow_id])
-    url = original_video_url(text, record.workflow_id)
-    if url is None:
-        raise WireFormatError(
-            detail=f"as29s named no original mp4 for {record.workflow_id}",
-            route="batchexecute:as29s",
-            remediation_hint=recoverable_clip_hint(record.workflow_id),
-        )
-    if not _is_allowed_download_host(url):
-        raise MediaDownloadError(
-            detail="as29s video URL host is outside Google's media allowlist",
-            route="batchexecute:as29s",
-            remediation_hint=recoverable_clip_hint(record.workflow_id),
-        )
-    reply = await client.get(url, timeout=_DOWNLOAD_TIMEOUT_S)
-    if reply.status_code != 200:
-        raise MediaDownloadError(
-            detail=f"video CDN download returned HTTP {reply.status_code}",
-            status=reply.status_code,
-            route="batchexecute:as29s",
-            remediation_hint=recoverable_clip_hint(record.workflow_id),
-        )
-    data = reply.content
-    _verify(data, expected=record.size_bytes, media_id=record.workflow_id)
-    return data
-
-
-async def _write_video_file(
-    data: bytes, out_dir: Path, output_file: Path | None, media_id: str
-) -> Path:
-    target = output_file if output_file is not None else out_dir / f"{media_id}.mp4"
-    target.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path = target.with_suffix(target.suffix + ".part")
-    await asyncio.to_thread(tmp_path.write_bytes, data)
-    await asyncio.to_thread(tmp_path.replace, target)
-    return target
-
-
 async def _page_for_client(client: FlowApiClient) -> tuple[Page, bool]:
     transport_page = getattr(client.transport, "_page", None)
     if transport_page is not None:
@@ -866,27 +665,7 @@ async def _ensure_project(
     return created.project_id
 
 
-def _video_result_from_record(
-    record: GenerationRecord, *, local_path: Path | None, project_id: str
-) -> VideoResult:
-    # batchexecute GenerationRecord puts rec[0] (Zzl0ze media_id) in .workflow_id
-    # and rec[2] (Zzl0ze workflow_id) in .media_id; align with Zzl0ze / media list.
-    return VideoResult(
-        status=VideoStatus(
-            media_id=record.workflow_id,
-            status=(
-                "MEDIA_GENERATION_STATUS_SUCCESSFUL"
-                if record.is_done
-                else "MEDIA_GENERATION_STATUS_FAILED"
-            ),
-            error_message=None if record.is_done else record.failure_message,
-        ),
-        local_path=local_path,
-        project_id=project_id,
-        flow_operation_id=record.workflow_id,
-        workflow_id=record.media_id,
-        transport="direct_http",
-    )
+_video_result_from_record = video_result_from_record
 
 
 # ---------------------------------------------------------------------------
@@ -1079,7 +858,12 @@ async def run_lumen_video_generate(
         if owns_client:
             await client.__aexit__(None, None, None)
 
-    return _video_result_from_record(record, local_path=local_path, project_id=effective_project)
+    return _video_result_from_record(
+        record,
+        local_path=local_path,
+        project_id=effective_project,
+        quoted_credits=quote.total_credits,
+    )
 
 
 def _collect_gen_image_inputs(
@@ -1498,7 +1282,12 @@ async def _run_lumen_video_edit_detailed(
             await client.__aexit__(None, None, None)
 
     return (
-        _video_result_from_record(record, local_path=local_path, project_id=effective_project),
+        _video_result_from_record(
+            record,
+            local_path=local_path,
+            project_id=effective_project,
+            quoted_credits=quote.total_credits,
+        ),
         live_source,
         quote,
     )
