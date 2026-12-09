@@ -58,8 +58,13 @@ _SPEC = (
     "Flow may have answered this upscale before the error, so gflow did not resend it "
     "(a 2K upscale spends no credits; a 4K upscale may spend credits).",
 )
-#: Flow's image upscale resolution enum (its bundle maps 1 to "2K" and 2 to "4K").
-_RESOLUTION = {TargetResolution.RES_2K: 1, TargetResolution.RES_4K: 2}
+#: Flow's image upscale resolution enum (its bundle maps 1 to "2K", 2 to "4K", 3 to "8K").
+_RESOLUTION = {
+    TargetResolution.RES_2K: 1,
+    TargetResolution.RES_4K: 2,
+    # This is made by Lumen.
+    TargetResolution.RES_8K: 3,
+}
 #: Flow refused the request before upscaling anything, and the download menu decides.
 IMAGE_REFUSED_BEFORE_UPSCALE = f"batchexecute:{UPSCALE_RPCID}"
 #: Flow refused this image with a named reason; final (exit 22).
@@ -75,8 +80,14 @@ _RESOURCE_EXHAUSTED = 8
 #: gRPC INTERNAL / UNAVAILABLE: transient, whatever reason they name.
 _TRANSIENT = frozenset({13, 14})
 #: The shortest long edge accepted per scale: the measured 2K output of a 768x1376 image is
-#: 1536x2752; 4K is unmeasured, so anything not clearly above 2K is refused.
-_MIN_LONG_EDGE = {"2K": 2000, "4K": 3000}
+#: 1536x2752; 4K is unmeasured, so anything not clearly above 2K is refused; 8K above 4K.
+_MIN_LONG_EDGE = {"2K": 2000, "4K": 3000, "8K": 5000}
+
+
+def _scale_label(resolution: TargetResolution) -> str:
+    if resolution is TargetResolution.RES_8K:
+        return "8K"
+    return "4K" if resolution is TargetResolution.RES_4K else "2K"
 
 
 async def run_direct_image_upscale(
@@ -92,7 +103,7 @@ async def run_direct_image_upscale(
 ) -> bytes:
     """One direct upscale of ``media_id``: mint, send ``SPrCad`` once, decode the image."""
     started = time.perf_counter()
-    scale = "4K" if resolution is TargetResolution.RES_4K else "2K"
+    scale = _scale_label(resolution)
     attempt = SubmitAttempt(_SPEC, profile_dir, tokens, on_before_submit=on_before_submit)
     try:
         async with _client(http_transport) as client, attempt:
@@ -168,7 +179,7 @@ def _refusal(outcome: SubmitOutcome, *, media_id: str, scale: str) -> GFlowError
             charged="no",
             remediation_hint="Flow is throttling this profile; wait a few minutes, then rerun it.",
         )
-    route = _refused_route(outcome, outcome.status, four_k=scale == "4K")
+    route = _refused_route(outcome, outcome.status, four_k=scale in ("4K", "8K"))
     if route is None:
         return None
     return _unavailable(media_id, scale, ", ".join(outcome.reasons) or outcome.cause, route)

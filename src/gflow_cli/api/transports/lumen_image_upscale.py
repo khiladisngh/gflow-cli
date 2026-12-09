@@ -67,14 +67,16 @@ _MAX_CONCURRENCY = 6
 _STAGGER_S = 0.25
 
 # Wire resolution enum in `SPrCad` payload `[media_id, scale_enum, ctx]`:
-# 2K = 1 (captured live 2026-09-30 & 2026-11-10); 4K = 2 (standard proto enum).
+# 2K = 1, 4K = 2, 8K = 3 (UPSAMPLE_IMAGE_RESOLUTION_E, Ultra 0 credits).
 _RESOLUTION_WIRE: dict[TargetResolution, int] = {
     TargetResolution.RES_2K: 1,
     TargetResolution.RES_4K: 2,
+    TargetResolution.RES_8K: 3,
 }
 _MIN_LONG_EDGE: dict[TargetResolution, int] = {
     TargetResolution.RES_2K: 1500,
     TargetResolution.RES_4K: 2400,
+    TargetResolution.RES_8K: 5000,
 }
 
 __all__ = [
