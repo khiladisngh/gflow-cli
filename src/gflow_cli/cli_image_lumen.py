@@ -594,6 +594,7 @@ def edit_subcommand(  # NOSONAR(S107) - one parameter per Click option
 _UPSCALE_SCALES: dict[str, TargetResolution] = {
     "2k": TargetResolution.RES_2K,
     "4k": TargetResolution.RES_4K,
+    "8k": TargetResolution.RES_8K,
 }
 
 
@@ -709,8 +710,8 @@ def _emit_upscale_batch_result(
     "--scale",
     "scale",
     required=True,
-    type=click.Choice(["2k", "4k"], case_sensitive=False),
-    help="Target resolution: 2k or 4k (4k requires Flow Ultra; 0 credits).",
+    type=click.Choice(["2k", "4k", "8k"], case_sensitive=False),
+    help="Target resolution: 2k, 4k, or 8k (4k/8k require Flow Ultra; 0 credits).",
 )
 @click.option(
     "--project",

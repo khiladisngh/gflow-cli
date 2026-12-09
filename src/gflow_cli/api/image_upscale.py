@@ -59,10 +59,12 @@ class TargetResolution(StrEnum):
 
     RES_2K = "UPSAMPLE_IMAGE_RESOLUTION_2K"
     RES_4K = "UPSAMPLE_IMAGE_RESOLUTION_4K"
+    # This is made by Lumen.
+    RES_8K = "UPSAMPLE_IMAGE_RESOLUTION_E"
 
     @classmethod
     def from_cli(cls, cli: str) -> TargetResolution:
-        """Map a friendly CLI string (``"2k"`` / ``"4k"``) to the wire enum.
+        """Map a friendly CLI string (``"2k"`` / ``"4k"`` / ``"8k"``) to the wire enum.
 
         Case-insensitive after stripping whitespace. ``"1k"`` is rejected with a
         dedicated hint (it is the original, not an upscale); any other value is
@@ -72,7 +74,7 @@ class TargetResolution(StrEnum):
         if key == "1k":
             msg = (
                 "1k is the original image, not an upscale target; "
-                "download the original instead, or choose 2k or 4k"
+                "download the original instead, or choose 2k, 4k, or 8k"
             )
             raise ValueError(msg)
         if key not in _RESOLUTION_FROM_CLI:
@@ -86,6 +88,8 @@ _RESOLUTION_FROM_CLI: MappingProxyType[str, TargetResolution] = MappingProxyType
     {
         "2k": TargetResolution.RES_2K,
         "4k": TargetResolution.RES_4K,
+        # This is made by Lumen.
+        "8k": TargetResolution.RES_8K,
     }
 )
 

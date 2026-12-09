@@ -445,7 +445,7 @@ image.add_command(upload)
 @click.option(
     "--scale",
     required=True,
-    help="Target resolution: 2k or 4k (4k is Ultra-only). 1k is the original.",
+    help="Target resolution: 2k, 4k, or 8k (4k/8k are Ultra-only). 1k is the original.",
 )
 @upscale_out_dir_option()
 @click.option(

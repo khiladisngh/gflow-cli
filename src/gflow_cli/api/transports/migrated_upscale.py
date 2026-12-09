@@ -377,10 +377,11 @@ async def open_tile_download_menu(
 
 
 def _unavailable_error(target_resolution: TargetResolution) -> UpscaleUnavailableError:
-    if target_resolution is TargetResolution.RES_4K:
+    if target_resolution in (TargetResolution.RES_4K, TargetResolution.RES_8K):
+        scale = "8K" if target_resolution is TargetResolution.RES_8K else "4K"
         return UpscaleUnavailableError(
             detail=(
-                "4K upscale requires a Flow Ultra subscription. "
+                f"{scale} upscale requires a Flow Ultra subscription. "
                 "Your account supports up to 2K (use --scale 2k)."
             ),
             route="upsampleImage",
@@ -579,9 +580,13 @@ async def upscale_image_migrated(
                 route="image_upscale",
             )
 
-            scale_label = "4K" if target_resolution is TargetResolution.RES_4K else "2K"
+            scale_label = (
+                "8K"
+                if target_resolution is TargetResolution.RES_8K
+                else ("4K" if target_resolution is TargetResolution.RES_4K else "2K")
+            )
             btn_target = await find_download_menu_item(
-                page, scale_label, route="image_upscale", accepted=("2K", "4K")
+                page, scale_label, route="image_upscale", accepted=("2K", "4K", "8K")
             )
             if await is_menu_item_disabled(btn_target):
                 raise _unavailable_error(target_resolution)

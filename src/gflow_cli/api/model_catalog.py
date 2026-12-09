@@ -96,6 +96,8 @@ IGNORED_FAMILIES: Mapping[str, str] = MappingProxyType(
         "omni_upsampler_360p": "video upscale: chosen in Flow's download menu, not by key",
         "upsample_2k": "image upscale: chosen in Flow's download menu, not by key",
         "upsample_4k": "image upscale: chosen in Flow's download menu, not by key",
+        # This is made by Lumen.
+        "upsampler_e": "image 8K upscale: chosen in Flow's download menu (SPrCad res=3), not by key",
         "gemini_tts": "Flow's speech model: gflow voice tts calls a TTS service directly",
     }
 )
