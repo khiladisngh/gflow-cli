@@ -56,6 +56,7 @@ from gflow_cli.api.transports._lumen_video_wire import (
     VideoCameraResult,
     VideoDryRunPlan,
     camera_presets_payload,
+    direct_video_json_payload,
     extract_at_mentions,
 )
 from gflow_cli.api.video import (
@@ -363,19 +364,7 @@ def _emit_direct_video_result(
 ) -> None:
     succeeded = result.status.status == "MEDIA_GENERATION_STATUS_SUCCESSFUL"
     if is_json:
-        json_output.emit(
-            {
-                "status": "ok" if succeeded else "failed",
-                "command": command,
-                "transport": result.transport,
-                "project_id": result.project_id,
-                "media_id": result.status.media_id,
-                "workflow_id": result.workflow_id,
-                "local_path": str(result.local_path) if result.local_path else None,
-                "prompt": prompt,
-                "error": result.status.error_message,
-            }
-        )
+        json_output.emit(direct_video_json_payload(command, result, prompt=prompt))
         if not succeeded:
             sys.exit(1)
         return
@@ -391,7 +380,8 @@ def _emit_direct_video_result(
         if result.local_path is not None:
             console.print(f"  saved to   : {safe_path_text(result.local_path)}")
     else:
-        console.print(f"[red]{command} failed:[/red] {result.status.error_message}")
+        reasons = ", ".join(result.status.failure_reasons) or result.status.error_message
+        console.print(f"[red]{command} failed:[/red] {reasons}")
         sys.exit(1)
 
 
