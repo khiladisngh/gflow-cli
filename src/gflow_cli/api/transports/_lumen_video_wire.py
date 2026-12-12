@@ -1602,7 +1602,7 @@ def parse_video_metadata_from_row(
     upload_info = _as_list(_slot(vid_block, 1))
     width, height, dur_node = _extract_video_dims_and_duration(gen_info, upload_info)
     duration_s = _parse_duration_node(dur_node)
-    aspect = _infer_aspect(width, height)
+    aspect = _infer_aspect(width, height, gen_info=gen_info)
     cam_enum = _extract_legacy_camera_enum(row, gen_info)
     cam_preset = decode_camera_preset_enum(cam_enum)
     title = fallback_title or _as_str(_slot(_as_list(_slot(row, 5)) or [], 1)) or media_id[:8]
@@ -1624,19 +1624,23 @@ def parse_video_metadata_from_row(
 def _extract_video_dims_and_duration(
     gen_info: list[Any] | None, upload_info: list[Any] | None
 ) -> tuple[int | None, int | None, object]:
+    fallback_dur: object = None
     for block in (upload_info, gen_info):
         if block is None:
             continue
         # Uploaded videos: [w, h, [dur_s, dur_ns?], ...]; generated: block[1] or block[2]
         w, h = _as_int(_slot(block, 0)), _as_int(_slot(block, 1))
+        cand_dur = _slot(block, 2)
         if w and h:
-            return w, h, _slot(block, 2)
+            return w, h, cand_dur
+        if fallback_dur is None and _parse_duration_node(cand_dur) is not None:
+            fallback_dur = cand_dur
         nested = _as_list(_slot(block, 2)) or _as_list(_slot(block, 1))
         if nested:
             nw, nh = _as_int(_slot(nested, 0)), _as_int(_slot(nested, 1))
             if nw and nh:
                 return nw, nh, _slot(nested, 2)
-    return None, None, None
+    return None, None, fallback_dur
 
 
 def _parse_duration_node(node: object) -> float | None:
@@ -1653,8 +1657,14 @@ def _parse_duration_node(node: object) -> float | None:
     return round(total, 3) if total > 0 else None
 
 
-def _infer_aspect(width: int | None, height: int | None) -> str:
-    if width and height and height > width:
+def _infer_aspect(
+    width: int | None, height: int | None, *, gen_info: list[Any] | None = None
+) -> str:
+    if width and height:
+        return "9:16" if height > width else "16:9"
+    # Flow generated videos carry aspect enum at gen_info[16] (1 = 9:16 portrait, 2 = 16:9).
+    slot = _as_int(_slot(gen_info or [], 16))
+    if slot == 1:
         return "9:16"
     return "16:9"
 

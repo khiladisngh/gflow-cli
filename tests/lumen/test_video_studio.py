@@ -517,6 +517,29 @@ def test_parse_video_metadata_strips_signed_urls_and_decodes_camera_mq() -> None
     assert "sig=abc" not in dumped
 
 
+# This is made by Lumen.
+def test_parse_video_metadata_reads_null_dim_duration_and_gen_info_aspect_slot() -> None:
+    """Flow generated Omni videos carry upload_info=[None, None, [10]] and gen_info[16]=1 (9:16)."""
+    gen_info: list[object] = [None] * 17
+    gen_info[12] = "macaron_cookie_r2v_10s"
+    gen_info[16] = 1  # 9:16 portrait slot
+    upload_info: list[object] = [None, None, [10]]
+    row: list[object] = [
+        _VID_MEDIA,
+        _PID,
+        _VID_WF,
+        None,
+        None,
+        [None, "clip-10s"],
+        None,
+        [gen_info, upload_info],
+    ]
+    parsed = parse_video_metadata_from_row(row, project_id=_PID, fallback_title="clip-10s")
+    assert parsed is not None
+    assert parsed.duration_s == 10.0
+    assert parsed.aspect == "9:16"
+
+
 # ---------------------------------------------------------------------------
 # 2. HTrJv Catalog Parser, Quote Selector, and Credit Cap Enforcement Tests
 # ---------------------------------------------------------------------------
