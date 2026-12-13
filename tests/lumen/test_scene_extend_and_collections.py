@@ -544,3 +544,176 @@ async def test_in_scene_extend_inherits_scene_aspect_ratio_over_default(
     assert isinstance(plan, vw.VideoDryRunPlan)
     assert plan.quote.aspect == "9:16"
     assert plan.quote.aspect_slot == 1
+
+
+# This is made by Lumen.
+def test_validate_extend_cumulative_duration_enforces_40s_cap() -> None:
+    lumen_scene_extend.validate_extend_cumulative_duration(
+        source_duration_s=30.0, segment_duration_s=10, segment_count=1, is_in_place=True
+    )
+    lumen_scene_extend.validate_extend_cumulative_duration(
+        source_duration_s=10.0, segment_duration_s=10, segment_count=3, is_in_place=True
+    )
+    with pytest.raises(ConfigurationError, match="caps at 40s cumulative"):
+        lumen_scene_extend.validate_extend_cumulative_duration(
+            source_duration_s=40.0, segment_duration_s=10, segment_count=1, is_in_place=True
+        )
+    with pytest.raises(ConfigurationError, match="caps at 40s cumulative"):
+        lumen_scene_extend.validate_extend_cumulative_duration(
+            source_duration_s=10.0, segment_duration_s=10, segment_count=4, is_in_place=True
+        )
+    # Explicit override and non-in-place models remain allowed.
+    lumen_scene_extend.validate_extend_cumulative_duration(
+        source_duration_s=40.0,
+        segment_duration_s=10,
+        segment_count=1,
+        is_in_place=True,
+        allow_over_cap=True,
+    )
+    lumen_scene_extend.validate_extend_cumulative_duration(
+        source_duration_s=40.0, segment_duration_s=10, segment_count=1, is_in_place=False
+    )
+
+
+# This is made by Lumen.
+@pytest.mark.asyncio
+async def test_ensure_segment_in_scene_preserves_source_when_duration_capped(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    scene_both = _sample_remote_scene(
+        clips=(_sample_clip(0, WF1, MID1), _sample_clip(1, WF2, MID2))
+    )
+    edits: list[lumen_scenes.SceneEditRequest] = []
+
+    async def _show_both(*_a: Any, **_kw: Any) -> sw.RemoteScene:
+        return scene_both
+
+    async def _fake_edit(
+        _pdir: Path, _ref: str, _pid: str, req: lumen_scenes.SceneEditRequest, **_kw: Any
+    ) -> sw.RemoteScene:
+        edits.append(req)
+        return scene_both
+
+    monkeypatch.setattr(lumen_scenes, "show_remote_scene", _show_both)
+    monkeypatch.setattr(lumen_scenes, "edit_remote_scene", _fake_edit)
+
+    updated = await lumen_scene_extend.ensure_segment_in_scene(
+        tmp_path,
+        project_id=PID,
+        scene_id=SID,
+        new_media_id=MID2,
+        new_workflow_id=WF2,
+        position=1,
+        replace_source_workflow_id=WF1,
+        previous_duration_s=40.04,
+        new_duration_s=41.02,
+    )
+    assert edits == []
+    assert len(updated.clips) == 2
+
+
+# This is made by Lumen.
+@pytest.mark.asyncio
+async def test_in_scene_extend_rejects_over_40s_before_billing(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from dataclasses import replace
+
+    long_clip = replace(_sample_clip(0, WF1, MID1), end_time=40.0, total_duration=40.0)
+    scene = _sample_remote_scene(clips=(long_clip,))
+
+    async def _fake_show(*_a: Any, **_kw: Any) -> sw.RemoteScene:
+        return scene
+
+    async def _fake_catalog(
+        *_a: Any, **_kw: Any
+    ) -> tuple[int, int, str, tuple[vw.VideoCatalogUsage, ...]]:
+        return 3, 35, "macaron_cookie", _sample_extend_usages()
+
+    async def _fake_resolve_vid(*_a: Any, **_kw: Any) -> vw.ResolvedRemoteVideo:
+        return vw.ResolvedRemoteVideo(
+            media_id=MID1,
+            workflow_id=WF1,
+            project_id=PID,
+            display_name="40s Clip",
+            duration_s=40.0,
+            aspect="9:16",
+        )
+
+    monkeypatch.setattr(lumen_scenes, "show_remote_scene", _fake_show)
+    monkeypatch.setattr(lumen_video_studio, "fetch_live_catalog_and_entitlements", _fake_catalog)
+    monkeypatch.setattr(lumen_video_studio, "resolve_remote_video_target", _fake_resolve_vid)
+
+    with pytest.raises(ConfigurationError, match="caps at 40s cumulative"):
+        await lumen_video_studio.run_lumen_video_extend_chain(
+            lumen_video_studio.LumenVideoExtendChainRequest(
+                source="last",
+                prompts=("Would cross 40s",),
+                segments=1,
+                scene_id=SID,
+                duration=3,
+                resolution="360p",
+                dry_run=True,
+            ),
+            profile_dir=tmp_path,
+            project_id=PID,
+        )
+
+
+# This is made by Lumen.
+def test_validate_extend_ingredient_slots_enforces_5_slot_cap() -> None:
+    lumen_scene_extend.validate_extend_ingredient_slots(ref_count=1, character_count=2)
+    lumen_scene_extend.validate_extend_ingredient_slots(ref_count=3, character_count=1)
+    with pytest.raises(ConfigurationError, match="5 combined ingredient slots"):
+        lumen_scene_extend.validate_extend_ingredient_slots(ref_count=1, character_count=3)
+    with pytest.raises(ConfigurationError, match="5 combined ingredient slots"):
+        lumen_scene_extend.validate_extend_ingredient_slots(ref_count=2, character_count=2)
+
+
+# This is made by Lumen.
+def test_build_video_prompt_document_interleaves_inline_at_ref_and_character_chips() -> None:
+    ref1 = vw.ResolvedMediaRef(media_id=MID1, display_name="Living Room Trio")
+    ref2 = vw.ResolvedMediaRef(media_id=MID2, display_name="Sofa Two Shot")
+    della = vw.ResolvedCharacterRef(entity_id=WF1, display_name="Della Rook")
+    doc = vw.build_video_prompt_document(
+        "Shot 1 matching @ref1: @Della Rook smiles. Hard cut to @ref2.",
+        media_refs=(ref1, ref2),
+        characters=(della,),
+    )
+    parts = doc[2][0]
+    assert parts == [
+        ["Shot 1 matching "],
+        [None, [[MID1, "Living Room Trio"]]],
+        [": "],
+        [None, [None, None, [WF1, "Della Rook"]]],
+        [" smiles. Hard cut to "],
+        [None, [[MID2, "Sofa Two Shot"]]],
+        ["."],
+    ]
+
+
+# This is made by Lumen.
+def test_extract_at_mentions_and_chips_handle_multiword_names_and_coded_refs() -> None:
+    prompt = (
+        "Characters: @Jo Park and @Della Rook. Match @ref1. "
+        "0.0-4.0s @Jo speaks from @26W51_001_02_ST; @Della Rook closes."
+    )
+    assert vw.extract_at_mentions(prompt) == (
+        "Jo Park",
+        "Della Rook",
+        "ref1",
+        "Jo",
+        "26W51_001_02_ST",
+    )
+    ref1 = vw.ResolvedMediaRef(media_id=MID1, display_name="26W51_001_02_ST.jpg")
+    jo = vw.ResolvedCharacterRef(entity_id=WF1, display_name="Jo Park")
+    della = vw.ResolvedCharacterRef(entity_id=WF2, display_name="Della Rook")
+    doc = vw.build_video_prompt_document(prompt, media_refs=(ref1,), characters=(jo, della))
+    assert isinstance(doc[2], list)
+    parts = doc[2][0]
+    jo_chip = [None, [None, None, [WF1, "Jo Park"]]]
+    della_chip = [None, [None, None, [WF2, "Della Rook"]]]
+    ref_chip = [None, [[MID1, "26W51_001_02_ST.jpg"]]]
+    assert parts.count(jo_chip) == 2
+    assert parts.count(della_chip) == 2
+    assert parts.count(ref_chip) == 2

@@ -122,7 +122,13 @@ CAMERA_WIRE_STATUS = (
 VideoOperationKind = Literal["t2v", "i2v", "i2v_fl", "r2v", "edit", "extend", "camera"]
 CameraPresetKind = Literal["motion", "position"]
 
-_AT_MENTION_RE = re.compile(r"(?<![\w@])@([A-Za-z0-9][A-Za-z0-9._-]{0,63})")
+_AT_MENTION_RE = re.compile(
+    r"(?<![\w@])@("
+    r"[A-Z][A-Za-z0-9'-]+(?:\s+[A-Z][A-Za-z0-9'-]+){1,2}"
+    r"|[A-Za-z0-9][A-Za-z0-9._-]{0,63}"
+    r")"
+)
+_REF_ALIAS_RE = re.compile(r"^ref\d+$", re.IGNORECASE)
 
 
 # ---------------------------------------------------------------------------
@@ -1151,16 +1157,89 @@ def select_video_usage_and_quote(
 
 # This is made by Lumen.
 def extract_at_mentions(prompt: str) -> tuple[str, ...]:
-    """Return unique ``@Name`` tokens in order of first appearance in *prompt*."""
+    """Return unique ``@Name`` / ``@First Last`` tokens in order of first appearance in *prompt*."""
     seen: set[str] = set()
     ordered: list[str] = []
     for match in _AT_MENTION_RE.finditer(prompt):
-        name = match.group(1)
+        name = match.group(1).rstrip(".,:;!?)]}")
+        if not name:
+            continue
         key = name.lower()
         if key not in seen:
             seen.add(key)
             ordered.append(name)
     return tuple(ordered)
+
+
+# This is made by Lumen.
+def _inline_mention_patterns(
+    media_refs: Sequence[ResolvedMediaRef],
+    characters: Sequence[ResolvedCharacterRef],
+) -> tuple[re.Pattern[str] | None, dict[str, tuple[str, object, int]]]:
+    """Compile case-insensitive inline ``@refN`` / ``@display_name`` token lookup."""
+    tokens: dict[str, tuple[str, object, int]] = {}
+    for idx, ref in enumerate(media_refs, start=1):
+        chip: object = [None, [[ref.media_id, ref.display_name]]]
+        tokens[f"@ref{idx}"] = ("ref", chip, idx - 1)
+        clean_ref = ref.display_name.strip()
+        if len(clean_ref) >= 2:
+            tokens[f"@{clean_ref.lower()}"] = ("ref", chip, idx - 1)
+            stem = clean_ref.rsplit(".", 1)[0].strip()
+            if len(stem) >= 2 and stem.lower() != clean_ref.lower():
+                tokens[f"@{stem.lower()}"] = ("ref", chip, idx - 1)
+    first_word_counts: dict[str, int] = {}
+    for char in characters:
+        parts = char.display_name.strip().split()
+        if len(parts) >= 2 and len(parts[0]) >= 2:
+            fw = parts[0].lower()
+            first_word_counts[fw] = first_word_counts.get(fw, 0) + 1
+    for idx, char in enumerate(characters):
+        chip = [None, [None, None, [char.entity_id, char.display_name]]]
+        clean_char = char.display_name.strip()
+        if len(clean_char) >= 2:
+            tokens[f"@{clean_char.lower()}"] = ("char", chip, idx)
+            parts = clean_char.split()
+            if (
+                len(parts) >= 2
+                and len(parts[0]) >= 2
+                and first_word_counts.get(parts[0].lower()) == 1
+            ):
+                tokens.setdefault(f"@{parts[0].lower()}", ("char", chip, idx))
+    if not tokens:
+        return None, {}
+    ordered = sorted(tokens, key=len, reverse=True)
+    regex = re.compile(
+        r"(?:" + "|".join(re.escape(tok) for tok in ordered) + r")(?![A-Za-z0-9_])",
+        re.IGNORECASE,
+    )
+    return regex, tokens
+
+
+# This is made by Lumen.
+def _splice_inline_mentions(
+    text: str,
+    regex: re.Pattern[str] | None,
+    tokens: dict[str, tuple[str, object, int]],
+) -> tuple[list[object], set[int], set[int]]:
+    """Split *text* on inline ``@`` mentions into interleaved text & chip segments."""
+    if regex is None or not text:
+        return [], set(), set()
+    parts: list[object] = []
+    used_refs: set[int] = set()
+    used_chars: set[int] = set()
+    pos = 0
+    for m in regex.finditer(text):
+        kind, chip, idx = tokens[m.group(0).lower()]
+        if m.start() > pos:
+            parts.append([text[pos : m.start()]])
+        parts.append(chip)
+        (used_refs if kind == "ref" else used_chars).add(idx)
+        pos = m.end()
+    if pos == 0:
+        return [], set(), set()
+    if pos < len(text):
+        parts.append([text[pos:]])
+    return parts, used_refs, used_chars
 
 
 # This is made by Lumen.
@@ -1172,21 +1251,29 @@ def build_video_prompt_document(
 ) -> list[object]:
     """Build Flow's ``hN`` prompt document ``[None, None, [parts]]`` (exact ``_.XK`` schema).
 
-    Supports mixed media reference chips (union field 1) and character entity chips
-    (union field 3) followed by text (part field 1).
+    Interleaves inline ``@ref1`` / ``@ref2`` / ``@<display_name>`` media chips and
+    ``@<Character Name>`` entity chips right where mentioned in *prompt*, and prepends any
+    unmentioned attached refs/characters so legacy prompts stay 100% backward compatible.
     """
-    parts: list[object] = []
-    for ref in media_refs:
-        # _.QK field 2 (mention) -> _.Sw field 1 (media: [media_id, title])
-        parts.append([None, [[ref.media_id, ref.display_name]]])
-    for char in characters:
-        # _.QK field 2 (mention) -> _.Sw field 3 (entity: [entity_id, title])
-        parts.append([None, [None, None, [char.entity_id, char.display_name]]])
     text = prompt.strip()
-    if parts:
-        text = f" {text}"
-    parts.append([text])
-    return [None, None, [parts]]
+    regex, tokens = _inline_mention_patterns(media_refs, characters)
+    inline_parts, used_refs, used_chars = _splice_inline_mentions(text, regex, tokens)
+    prefix: list[object] = [
+        [None, [[ref.media_id, ref.display_name]]]
+        for idx, ref in enumerate(media_refs)
+        if idx not in used_refs
+    ] + [
+        [None, [None, None, [char.entity_id, char.display_name]]]
+        for idx, char in enumerate(characters)
+        if idx not in used_chars
+    ]
+    if inline_parts:
+        if prefix and isinstance(inline_parts[0], list) and len(inline_parts[0]) == 1:
+            first_txt = str(inline_parts[0][0])
+            if first_txt and not first_txt.startswith(" "):
+                inline_parts[0] = [f" {first_txt}"]
+        return [None, None, [prefix + inline_parts]]
+    return [None, None, [[*prefix, [f" {text}" if prefix else text]]]]
 
 
 def _duration_proto(seconds: float) -> list[int]:
