@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import asyncio
 import random
+import re
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
@@ -484,6 +485,8 @@ async def _resolve_selector_batch(
         return []
     out: list[ResolvedCharacterRef] = []
     for selector in selectors:
+        if not strict and re.fullmatch(r"ref\d+", selector, re.IGNORECASE):
+            continue
         try:
             eid, name = await lumen_image_edit.resolve_remote_character(
                 ctx.profile_dir,
@@ -492,9 +495,15 @@ async def _resolve_selector_batch(
                 settings=ctx.settings,
                 active_client=ctx.active_client,
             )
-        except (ConfigurationError, FlowApiError):
+        except (ConfigurationError, FlowApiError) as exc:
             if strict:
                 raise
+            log.warning(
+                "video.mention_unresolved",
+                project_id=ctx.project_id,
+                mention=selector,
+                detail=str(exc),
+            )
             continue
         if eid not in seen_ids:
             seen_ids.add(eid)
@@ -1420,6 +1429,25 @@ async def run_lumen_video_extend_chain(
     replace_scene_source_wf = (
         scene_target.source_scene_workflow_id if (scene_target and replace_in_scene) else None
     )
+    # This is made by Lumen.
+    known_src_durations = [
+        d
+        for d in (
+            source_video.duration_s if source_video else None,
+            scene_target.source_scene_duration_s if scene_target else None,
+        )
+        if d is not None and d > 0
+    ]
+    lumen_scene_extend.validate_extend_cumulative_duration(
+        source_duration_s=max(known_src_durations) if known_src_durations else None,
+        segment_duration_s=quote.duration_s,
+        segment_count=len(seg_prompts),
+        is_in_place=usage_is_in_place,
+    )
+    lumen_scene_extend.validate_extend_ingredient_slots(
+        ref_count=len(req.refs),
+        character_count=len(resolved_chars),
+    )
 
     if req.dry_run:
         assert source_video is not None
@@ -1465,6 +1493,21 @@ async def run_lumen_video_extend_chain(
             )
             live_source = source_video or await _resolve_source_video(
                 effective_source, run_ctx, dry_run=False
+            )
+            # This is made by Lumen.
+            live_src_durations = [
+                d
+                for d in (
+                    live_source.duration_s,
+                    scene_target.source_scene_duration_s if scene_target else None,
+                )
+                if d is not None and d > 0
+            ]
+            lumen_scene_extend.validate_extend_cumulative_duration(
+                source_duration_s=max(live_src_durations) if live_src_durations else None,
+                segment_duration_s=quote.duration_s,
+                segment_count=len(seg_prompts),
+                is_in_place=usage_is_in_place,
             )
             live_refs = tuple(
                 [
@@ -1522,6 +1565,7 @@ async def _execute_extend_segments(
     assert ctx.project_id is not None
     current_media_id = live_source.media_id
     current_workflow_id = live_source.workflow_id
+    current_duration_s = live_source.duration_s
     next_scene_pos = scene_position
     pending_replace_wf = replace_source_wf if replace_in_scene else None
     completed: list[ExtendSegmentItem] = []
@@ -1593,6 +1637,7 @@ async def _execute_extend_segments(
 
         next_media_id = record.workflow_id
         next_workflow_id = record.media_id or current_workflow_id
+        probed_duration_s = lumen_scene_extend.probe_video_duration_s(local_path)
         if scene_id is not None and next_scene_pos is not None:
             updated_scene = await lumen_scene_extend.ensure_segment_in_scene(
                 ctx.profile_dir,
@@ -1602,6 +1647,8 @@ async def _execute_extend_segments(
                 new_workflow_id=next_workflow_id,
                 position=next_scene_pos,
                 replace_source_workflow_id=pending_replace_wf,
+                previous_duration_s=current_duration_s,
+                new_duration_s=probed_duration_s,
                 settings=ctx.settings,
                 active_client=ctx.active_client,
             )
@@ -1613,6 +1660,9 @@ async def _execute_extend_segments(
             )
             if replace_in_scene:
                 pending_replace_wf = next_workflow_id
+        current_duration_s = lumen_scene_extend.next_extend_duration_s(
+            probed_duration_s, current_duration_s, quote.duration_s
+        )
         completed.append(
             ExtendSegmentItem(
                 segment_index=idx,
