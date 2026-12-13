@@ -25,7 +25,9 @@ in-scene ``fZytfe`` contract:
 # This is made by Lumen.
 from __future__ import annotations
 
+import os
 import shutil
+import subprocess
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
@@ -59,6 +61,112 @@ log = structlog.get_logger(__name__)
 
 _LAST_SENTINELS: frozenset[str] = frozenset({"", "last", "@last", "scene"})
 _DRY_RUN_PLACEHOLDER = "<RECAPTCHA_TOKEN_MINTED_ON_LIVE_RUN>"
+MAX_OMNI_EXTEND_CUMULATIVE_S: float = 40.0
+MIN_EXTEND_GROWTH_S: float = 2.0
+MAX_EXTEND_INGREDIENT_SLOTS: int = 5
+
+
+# This is made by Lumen.
+def validate_extend_ingredient_slots(*, ref_count: int, character_count: int) -> None:
+    """Block ``fZytfe`` extend calls exceeding Flow's 5-slot ingredient cap (2/char + 1/ref)."""
+    slots = (2 * max(0, character_count)) + max(0, ref_count)
+    if slots > MAX_EXTEND_INGREDIENT_SLOTS:
+        msg = (
+            f"Flow fZytfe extend allows at most {MAX_EXTEND_INGREDIENT_SLOTS} combined ingredient "
+            f"slots (2 per Character + 1 per --ref); got {character_count} Character(s) and "
+            f"{ref_count} ref(s) = {slots} slots (triggers rpc error [3] INVALID_ARGUMENT). "
+            "Pass at most 2 Characters + 1 --ref (or 1 Character + up to 3 --ref)."
+        )
+        raise ConfigurationError(msg)
+
+
+# This is made by Lumen.
+def validate_extend_cumulative_duration(
+    *,
+    source_duration_s: float | None,
+    segment_duration_s: int | None,
+    segment_count: int,
+    is_in_place: bool,
+    allow_over_cap: bool | None = None,
+) -> None:
+    """Block Omni 1.2 in-place extends that would cross Flow's empirical 40s ceiling.
+
+    Past 40s cumulative, Flow's ``fZytfe`` MP4 output caps at ~41.0s and silently
+    overwrites the 31-41s window while scene metadata claims 50s/60s.
+    """
+    override = (
+        allow_over_cap
+        if allow_over_cap is not None
+        else os.environ.get("GFLOW_CLI_ALLOW_EXTEND_OVER_40S", "").strip() == "1"
+    )
+    if (
+        not is_in_place
+        or override
+        or source_duration_s is None
+        or source_duration_s <= 0
+        or segment_duration_s is None
+        or segment_duration_s <= 0
+    ):
+        return
+    projected = source_duration_s + float(segment_duration_s * max(1, segment_count))
+    if projected > MAX_OMNI_EXTEND_CUMULATIVE_S + 0.5:
+        msg = (
+            f"Omni 1.2 in-place extend caps at {MAX_OMNI_EXTEND_CUMULATIVE_S:.0f}s cumulative "
+            f"(source {source_duration_s:.1f}s + {segment_count}x{segment_duration_s}s = "
+            f"{projected:.1f}s). Past 40s Flow caps MP4 output at ~41s and silently overwrites "
+            "middle frames. Save the last frame and start a second clip in the same Flow Scene "
+            "instead (or set GFLOW_CLI_ALLOW_EXTEND_OVER_40S=1 to override)."
+        )
+        raise ConfigurationError(msg)
+
+
+# This is made by Lumen.
+def next_extend_duration_s(
+    probed_duration_s: float | None,
+    current_duration_s: float | None,
+    segment_duration_s: int | None,
+) -> float | None:
+    """Update tracked cumulative clip duration after an extend segment finishes."""
+    if probed_duration_s is not None and probed_duration_s > 0:
+        return probed_duration_s
+    if current_duration_s is not None and segment_duration_s is not None:
+        return current_duration_s + float(segment_duration_s)
+    return current_duration_s
+
+
+# This is made by Lumen.
+def probe_video_duration_s(path: Path | None) -> float | None:
+    """Return actual container duration in seconds via ffprobe, or None if unavailable."""
+    if path is None or not path.is_file():
+        return None
+    ffprobe_bin = shutil.which("ffprobe")
+    if not ffprobe_bin:
+        return None
+    try:
+        proc = subprocess.run(  # noqa: S603
+            [
+                ffprobe_bin,
+                "-v",
+                "error",
+                "-show_entries",
+                "format=duration",
+                "-of",
+                "csv=p=0",
+                str(path),
+            ],
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+        )
+    except OSError:
+        return None
+    if proc.returncode != 0:
+        return None
+    try:
+        return float(proc.stdout.strip())
+    except ValueError:
+        return None
 
 
 # This is made by Lumen.
@@ -70,6 +178,7 @@ class ResolvedSceneExtendTarget:
     effective_source: str
     insert_position: int
     source_scene_workflow_id: str | None = None
+    source_scene_duration_s: float | None = None
 
 
 # This is made by Lumen.
@@ -97,6 +206,7 @@ async def resolve_scene_extend_target(
     cleaned_source = source.strip()
     use_last_clip = cleaned_source.lower() in _LAST_SENTINELS or cleaned_source == scene.scene_id
     source_scene_wf: str | None = None
+    source_scene_dur: float | None = None
     if use_last_clip:
         if not scene.clips:
             msg = (
@@ -107,6 +217,7 @@ async def resolve_scene_extend_target(
         last_clip = scene.clips[-1]
         effective_source = last_clip.media_id or last_clip.workflow_id
         source_scene_wf = last_clip.workflow_id or last_clip.media_id or None
+        source_scene_dur = last_clip.total_duration or last_clip.duration_s
         default_pos = len(scene.clips)
     else:
         effective_source = cleaned_source
@@ -121,6 +232,7 @@ async def resolve_scene_extend_target(
         if matched_idx is not None:
             matched_clip = scene.clips[matched_idx]
             source_scene_wf = matched_clip.workflow_id or matched_clip.media_id or None
+            source_scene_dur = matched_clip.total_duration or matched_clip.duration_s
         default_pos = (matched_idx + 1) if matched_idx is not None else len(scene.clips)
 
     position = default_pos if insert_at is None else insert_at
@@ -135,6 +247,7 @@ async def resolve_scene_extend_target(
         effective_source=effective_source,
         insert_position=position,
         source_scene_workflow_id=source_scene_wf,
+        source_scene_duration_s=source_scene_dur,
     )
 
 
@@ -188,6 +301,8 @@ async def ensure_segment_in_scene(
     new_workflow_id: str,
     position: int,
     replace_source_workflow_id: str | None = None,
+    previous_duration_s: float | None = None,
+    new_duration_s: float | None = None,
     settings: Settings | None = None,
     active_client: FlowApiClient | None = None,
 ) -> RemoteScene:
@@ -196,7 +311,8 @@ async def ensure_segment_in_scene(
     Omni 1.2 Flash (``is_extend_in_place=True``) returns a cumulative video containing the
     entire source clip plus the newly generated tail. When ``replace_source_workflow_id`` is
     provided, remove the shorter superseded source clip via ``GoMJte`` once the longer clip
-    is confirmed on the timeline so the scene does not duplicate the prefix.
+    is confirmed on the timeline — EXCEPT when actual duration did not grow past
+    ``previous_duration_s + MIN_EXTEND_GROWTH_S`` (Flow's ~41s ceiling bug).
     """
     scene = await lumen_scenes.show_remote_scene(
         profile_dir,
@@ -223,6 +339,20 @@ async def ensure_segment_in_scene(
             settings=settings,
             active_client=active_client,
         )
+
+    if (
+        previous_duration_s is not None
+        and new_duration_s is not None
+        and new_duration_s <= previous_duration_s + MIN_EXTEND_GROWTH_S
+    ):
+        log.warning(
+            "lumen.scene_extend.keep_source_duration_capped",
+            scene_id=scene_id,
+            previous_duration_s=previous_duration_s,
+            new_duration_s=new_duration_s,
+            new_media_id=new_media_id,
+        )
+        return scene
 
     superseded_idx = _find_superseded_clip_index(
         scene,
@@ -394,12 +524,19 @@ def build_extend_dry_run_plan(
 
 
 __all__ = [
+    "MAX_EXTEND_INGREDIENT_SLOTS",
+    "MAX_OMNI_EXTEND_CUMULATIVE_S",
+    "MIN_EXTEND_GROWTH_S",
     "ResolvedSceneExtendTarget",
     "build_extend_dry_run_plan",
     "ensure_segment_in_scene",
     "export_extended_scene_if_requested",
+    "next_extend_duration_s",
     "next_scene_insert_position",
+    "probe_video_duration_s",
     "resolve_scene_extend_target",
     "segment_output_path",
     "stitch_or_copy_extend_segments",
+    "validate_extend_cumulative_duration",
+    "validate_extend_ingredient_slots",
 ]
