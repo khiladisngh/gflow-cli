@@ -27,6 +27,7 @@ from gflow_cli._cli_helpers import (
     _resolve_profile,
     _validate_project_id,
     output_format_option,
+    refuse_image_prompts,
     run_with_handlers,
     spends_credits,
 )
@@ -166,7 +167,7 @@ def _emit_say_table(result: lumen_agent_chat.AgentSayResult) -> None:
 # This is made by Lumen.
 @spends_credits(True)
 @click.command("say")
-@click.argument("prompt", metavar="PROMPT")
+@click.argument("prompt", metavar="PROMPT", callback=refuse_image_prompts)
 @click.option(
     "--project",
     "project_id",

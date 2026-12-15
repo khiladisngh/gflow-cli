@@ -32,7 +32,7 @@ from gflow_cli.api.transports._lumen_video_wire import (
     is_terminal_poll_record,
     raise_if_refusal_frame,
 )
-from gflow_cli.api.transports._mc_common import _submit_refusal
+from gflow_cli.api.transports._mc_refusal import _submit_refusal
 from gflow_cli.api.transports._ui_common import _is_allowed_download_host
 from gflow_cli.api.transports.batchexecute import (
     GenerationRecord,
