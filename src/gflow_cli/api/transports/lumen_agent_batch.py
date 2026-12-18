@@ -14,6 +14,7 @@ Zero signed CDN URLs, cookies, or tokens are exposed in any public DTO, JSON out
 # This is made by Lumen.
 from __future__ import annotations
 
+import asyncio
 import json
 import re
 import tomllib
@@ -65,8 +66,11 @@ def _resolve_agent_model_label(model: str) -> str:
     return _AGENT_MODEL_ALIAS_LABELS.get(cleaned.lower(), cleaned) or DEFAULT_BATCH_MODEL
 DEFAULT_CHUNK_SIZE = 4
 MIN_CHUNK_SIZE = 1
-MAX_CHUNK_SIZE = 8
+MAX_CHUNK_SIZE = 24
+MAX_TURN_REFS = 14
+_STRAGGLER_POLL_DELAYS_S: tuple[float, ...] = (12.0, 20.0)
 _MAX_STEM_LEN = 120
+_POOL_REF_TOKEN_RE = re.compile(r"\{ref(\d*)\}", re.IGNORECASE)
 
 AgentBatchMode = Literal["auto", "single-turn", "per-item"]
 ResolvedBatchMode = Literal["single-turn", "per-item"]
@@ -172,6 +176,8 @@ class AgentBatchRequest:
     max_credits: int = 0
     timeout_s: float = 240.0
     profile_name: str | None = None
+    pool_refs: bool = False
+    recover_stragglers: bool = True
 
 
 # This is made by Lumen.
@@ -541,6 +547,55 @@ def _all_items_share_bindings(
     )
 
 
+def _pool_chunk_bindings(
+    chunk: Sequence[AgentBatchItem],
+    *,
+    shared_refs: Sequence[str],
+    shared_characters: Sequence[str],
+) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    """Compute deduplicated union of refs (<= MAX_TURN_REFS) and characters for one chunk."""
+    all_refs: list[str] = list(shared_refs)
+    all_chars: list[str] = list(shared_characters)
+    for item in chunk:
+        all_refs.extend(item.refs)
+        all_chars.extend(item.characters)
+    pooled_refs = _dedupe_strs(all_refs)
+    pooled_chars = _dedupe_strs(all_chars)
+    if len(pooled_refs) > MAX_TURN_REFS:
+        msg = (
+            f"Chunk requires {len(pooled_refs)} unique refs, exceeding Flow's "
+            f"{MAX_TURN_REFS}-ref per-turn ceiling."
+        )
+        raise ValueError(msg)
+    return pooled_refs, pooled_chars
+
+
+def _bind_item_prompt_for_pool(
+    prompt: str,
+    *,
+    local_refs: Sequence[str],
+    pooled_refs: Sequence[str],
+) -> str:
+    """Bind one item's prompt to its exact subset of ``{refM}`` indices inside ``pooled_refs``."""
+    if not local_refs or tuple(local_refs) == tuple(pooled_refs):
+        return prompt
+    index_by_ref = {ref: idx for idx, ref in enumerate(pooled_refs, start=1)}
+    mapped = [index_by_ref[ref] for ref in local_refs if ref in index_by_ref]
+    if not mapped:
+        return prompt
+    if _POOL_REF_TOKEN_RE.search(prompt):
+        def _remap(match: re.Match[str]) -> str:
+            digits = match.group(1)
+            local_idx = 1 if not digits else int(digits)
+            if 1 <= local_idx <= len(mapped):
+                return f"{{ref{mapped[local_idx - 1]}}}"
+            return match.group(0)
+
+        return _POOL_REF_TOKEN_RE.sub(_remap, prompt)
+    bindings = ", ".join(f"image {k}={{ref{m}}}" for k, m in enumerate(mapped, start=1))
+    return f"[Use ONLY these attached references in order: {bindings}] {prompt}"
+
+
 # This is made by Lumen.
 def resolve_batch_mode(
     items: Sequence[AgentBatchItem],
@@ -549,18 +604,26 @@ def resolve_batch_mode(
     separate_threads: bool = False,
     shared_refs: Sequence[str] = (),
     shared_characters: Sequence[str] = (),
+    pool_refs: bool = False,
+    chunk_size: int = DEFAULT_CHUNK_SIZE,
 ) -> ResolvedBatchMode:
     """Resolve ``auto|single-turn|per-item`` into the concrete execution strategy."""
     if mode == "single-turn":
         if separate_threads:
             msg = "--separate-threads is only valid with --mode per-item or --mode auto."
             raise ValueError(msg)
+        if pool_refs:
+            for _, chunk in chunk_items(items, chunk_size=max(1, min(MAX_CHUNK_SIZE, chunk_size))):
+                _pool_chunk_bindings(
+                    chunk, shared_refs=shared_refs, shared_characters=shared_characters
+                )
+            return "single-turn"
         if not _all_items_share_bindings(
             items, shared_refs=shared_refs, shared_characters=shared_characters
         ):
             msg = (
                 "Items have differing per-item refs or characters; "
-                "use --mode per-item or --mode auto."
+                "use --mode per-item, --mode auto, or --pool-refs."
             )
             raise ValueError(msg)
         return "single-turn"
@@ -568,6 +631,15 @@ def resolve_batch_mode(
         return "per-item"
     if separate_threads or len(items) <= 1:
         return "per-item"
+    if pool_refs:
+        try:
+            for _, chunk in chunk_items(items, chunk_size=max(1, min(MAX_CHUNK_SIZE, chunk_size))):
+                _pool_chunk_bindings(
+                    chunk, shared_refs=shared_refs, shared_characters=shared_characters
+                )
+            return "single-turn"
+        except ValueError:
+            return "per-item"
     if _all_items_share_bindings(
         items, shared_refs=shared_refs, shared_characters=shared_characters
     ):
@@ -597,6 +669,8 @@ def build_chunk_prompt(
     *,
     default_model: str = DEFAULT_BATCH_MODEL,
     default_aspect: str | None = None,
+    shared_refs: Sequence[str] = (),
+    pooled_refs: Sequence[str] = (),
 ) -> str:
     """Build a structured Flow Agent prompt requesting exactly ``N`` distinct images."""
     count = len(items)
@@ -626,7 +700,13 @@ def build_chunk_prompt(
         if item_aspect and item_aspect != common_aspect:
             overrides.append(f"aspect ratio: {item_aspect}")
         suffix = f" ({', '.join(overrides)})" if overrides else ""
-        lines.append(f"{idx}. {item.prompt}{suffix}")
+        item_prompt = item.prompt
+        if pooled_refs:
+            local_refs = _dedupe_strs((*shared_refs, *item.refs))
+            item_prompt = _bind_item_prompt_for_pool(
+                item_prompt, local_refs=local_refs, pooled_refs=pooled_refs
+            )
+        lines.append(f"{idx}. {item_prompt}{suffix}")
     return "\n".join(lines)
 
 
@@ -1182,26 +1262,33 @@ def _build_turn_plan(
     resolved_mode: ResolvedBatchMode,
 ) -> list[tuple[int, tuple[AgentBatchItem, ...], str, tuple[str, ...], tuple[str, ...]]]:
     if resolved_mode == "single-turn":
-        shared_refs, shared_chars = _item_effective_bindings(
-            request.items[0],
-            shared_refs=request.refs,
-            shared_characters=request.characters,
-        )
-        return [
-            (
-                offset,
-                chunk,
-                build_chunk_prompt(
+        plan: list[tuple[int, tuple[AgentBatchItem, ...], str, tuple[str, ...], tuple[str, ...]]] = []
+        for offset, chunk in chunk_items(request.items, chunk_size=request.chunk_size):
+            if request.pool_refs:
+                chunk_refs, chunk_chars = _pool_chunk_bindings(
+                    chunk, shared_refs=request.refs, shared_characters=request.characters
+                )
+                prompt = build_chunk_prompt(
                     chunk,
                     default_model=request.default_model,
                     default_aspect=request.default_aspect,
-                ),
-                shared_refs,
-                shared_chars,
-            )
-            for offset, chunk in chunk_items(request.items, chunk_size=request.chunk_size)
-        ]
-    plan: list[tuple[int, tuple[AgentBatchItem, ...], str, tuple[str, ...], tuple[str, ...]]] = []
+                    shared_refs=request.refs,
+                    pooled_refs=chunk_refs,
+                )
+            else:
+                chunk_refs, chunk_chars = _item_effective_bindings(
+                    chunk[0],
+                    shared_refs=request.refs,
+                    shared_characters=request.characters,
+                )
+                prompt = build_chunk_prompt(
+                    chunk,
+                    default_model=request.default_model,
+                    default_aspect=request.default_aspect,
+                )
+            plan.append((offset, chunk, prompt, chunk_refs, chunk_chars))
+        return plan
+    plan = []
     for idx, item in enumerate(request.items):
         refs, chars = _item_effective_bindings(
             item, shared_refs=request.refs, shared_characters=request.characters
@@ -1211,6 +1298,56 @@ def _build_turn_plan(
         )
         plan.append((idx, (item,), prompt, refs, chars))
     return plan
+
+
+async def _recover_thread_stragglers(
+    profile_dir: Path,
+    project_id: str,
+    thread_id: str,
+    *,
+    expected_count: int,
+    existing: tuple[lumen_agent_threads.AgentGeneratedOutput, ...],
+    seen_media_ids: set[str],
+    settings: Settings,
+) -> tuple[lumen_agent_threads.AgentGeneratedOutput, ...]:
+    """Re-query ``mrlkwd`` (``get_agent_thread``) when WebChannel closes before async images finish."""
+    collected = list(existing)
+    if len(collected) >= expected_count or not _STRAGGLER_POLL_DELAYS_S:
+        return tuple(collected)
+    for delay_s in _STRAGGLER_POLL_DELAYS_S:
+        if delay_s > 0:
+            await asyncio.sleep(delay_s)
+        try:
+            detail = await lumen_agent_threads.get_agent_thread(
+                profile_dir, project_id, thread_id, settings=settings
+            )
+        except Exception:
+            break
+        added_here = 0
+        for turn in detail.turns:
+            for out in turn.outputs:
+                if (
+                    out.media_type != "image"
+                    or out.status != "success"
+                    or not out.media_id
+                    or out.media_id in seen_media_ids
+                ):
+                    continue
+                seen_media_ids.add(out.media_id)
+                collected.append(
+                    replace(
+                        out,
+                        model=_clean_opt(out.model),
+                        prompt=_clean_opt(out.prompt),
+                        error_message=_clean_opt(out.error_message),
+                    )
+                )
+                added_here += 1
+        if len(collected) >= expected_count:
+            break
+        if added_here == 0 and delay_s == _STRAGGLER_POLL_DELAYS_S[-1]:
+            break
+    return tuple(collected)
 
 
 # ---------------------------------------------------------------------------
@@ -1235,6 +1372,8 @@ def _validate_batch_request(request: AgentBatchRequest) -> ResolvedBatchMode:
             separate_threads=request.separate_threads,
             shared_refs=request.refs,
             shared_characters=request.characters,
+            pool_refs=request.pool_refs,
+            chunk_size=request.chunk_size,
         )
     except ValueError as exc:
         raise ConfigurationError(detail=str(exc)) from exc
@@ -1294,6 +1433,21 @@ async def run_agent_batch(
             turn_ids.append(turn_res.turn_id)
 
         turn_outputs = _extract_turn_image_outputs(turn_res, seen_media_ids=seen_media_ids)
+        if (
+            request.recover_stragglers
+            and len(turn_outputs) < len(chunk)
+            and turn_res.status == "completed"
+            and turn_res.thread_id
+        ):
+            turn_outputs = await _recover_thread_stragglers(
+                profile_dir,
+                request.project_id,
+                turn_res.thread_id,
+                expected_count=len(chunk),
+                existing=turn_outputs,
+                seen_media_ids=seen_media_ids,
+                settings=resolved_settings,
+            )
         matched, unmatched = match_outputs_to_items(chunk, turn_outputs)
         unmatched_all.extend(unmatched)
         _record_chunk_outcomes(chunk, offset, turn_res, matched, results)

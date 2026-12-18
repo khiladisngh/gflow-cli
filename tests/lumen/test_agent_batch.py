@@ -259,8 +259,13 @@ def test_resolve_batch_mode_and_chunking() -> None:
         chunk_size=2,
     )
     assert [(off, len(ch)) for off, ch in chunks] == [(0, 2), (2, 2), (4, 1)]
+    chunks_24 = lumen_agent_batch.chunk_items(
+        tuple(lumen_agent_batch.AgentBatchItem(id=f"i-{k}", prompt=f"p{k}") for k in range(24)),
+        chunk_size=24,
+    )
+    assert [(off, len(ch)) for off, ch in chunks_24] == [(0, 24)]
     with pytest.raises(ValueError, match="chunk-size"):
-        lumen_agent_batch.chunk_items(uniform, chunk_size=9)
+        lumen_agent_batch.chunk_items(uniform, chunk_size=25)
 
 
 # This is made by Lumen.
@@ -942,4 +947,112 @@ def test_agent_batch_normalizes_nano3_cli_alias() -> None:
         default_aspect="9:16",
     )
     assert 'Generate 1 image using image model "Nano Banana 3"' in per_item
+
+
+# This is made by Lumen.
+def test_pool_refs_single_turn_binding_and_cap() -> None:
+    items = (
+        lumen_agent_batch.AgentBatchItem(
+            id="s1",
+            prompt="Using image 1 as her figure and image 2 as the place, Della laughs.",
+            refs=(_MID_1, _MID_2),
+            characters=("Della Rook",),
+        ),
+        lumen_agent_batch.AgentBatchItem(
+            id="s2",
+            prompt="Candid photo from {ref1} and {ref2} in the reverse angle.",
+            refs=(_MID_1, _MID_3),
+            characters=("Della Rook",),
+        ),
+    )
+    assert (
+        lumen_agent_batch.resolve_batch_mode(
+            items, mode="single-turn", pool_refs=True, chunk_size=24
+        )
+        == "single-turn"
+    )
+    req = lumen_agent_batch.AgentBatchRequest(
+        project_id=_PID,
+        items=items,
+        mode="single-turn",
+        chunk_size=24,
+        pool_refs=True,
+    )
+    plan = lumen_agent_batch._build_turn_plan(req, "single-turn")
+    assert len(plan) == 1
+    _, _, prompt, pooled_refs, pooled_chars = plan[0]
+    assert pooled_refs == (_MID_1, _MID_2, _MID_3)
+    assert pooled_chars == ("Della Rook",)
+    assert "[Use ONLY these attached references in order: image 1={ref1}, image 2={ref2}]" in prompt
+    assert "from {ref1} and {ref3} in the reverse angle." in prompt
+
+    too_many = tuple(
+        lumen_agent_batch.AgentBatchItem(
+            id=f"r-{k}",
+            prompt=f"shot {k}",
+            refs=(f"bbbbbbbb-0000-4000-8000-{k:012d}",),
+        )
+        for k in range(15)
+    )
+    with pytest.raises(ValueError, match="14-ref"):
+        lumen_agent_batch.resolve_batch_mode(
+            too_many, mode="single-turn", pool_refs=True, chunk_size=24
+        )
+
+
+# This is made by Lumen.
+@pytest.mark.asyncio
+async def test_run_agent_batch_recovers_stragglers_via_thread_show(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setattr(lumen_agent_batch, "_STRAGGLER_POLL_DELAYS_S", (0.0,))
+    items = (
+        lumen_agent_batch.AgentBatchItem(id="a", prompt="Red ceramic mug on oak table"),
+        lumen_agent_batch.AgentBatchItem(id="b", prompt="Blue glass lantern in fresh snow"),
+    )
+    say_mock = AsyncMock(
+        return_value=lumen_agent_chat.AgentSayResult(
+            project_id=_PID,
+            thread_id=_TID_1,
+            turn_id="turn-1",
+            status="completed",
+            turn_state="completed",
+            outputs=(_out(_MID_1, workflow_id=_WF_1, prompt="Red ceramic mug on oak table"),),
+        )
+    )
+    thread_detail = lumen_agent_threads.AgentThreadDetail(
+        thread=lumen_agent_threads.AgentThreadSummary(
+            thread_id=_TID_1,
+            project_id=_PID,
+            title="Batch",
+            state="active",
+        ),
+        turns=(
+            lumen_agent_threads.AgentTurn(
+                turn_index=1,
+                turn_id="turn-1",
+                state="completed",
+                outputs=(
+                    _out(_MID_1, workflow_id=_WF_1, prompt="Red ceramic mug on oak table"),
+                    _out(_MID_2, workflow_id=_WF_2, prompt="Blue glass lantern in fresh snow"),
+                ),
+            ),
+        ),
+    )
+    get_thread_mock = AsyncMock(return_value=thread_detail)
+    monkeypatch.setattr(lumen_agent_chat, "say_agent", say_mock)
+    monkeypatch.setattr(lumen_agent_threads, "get_agent_thread", get_thread_mock)
+
+    req = lumen_agent_batch.AgentBatchRequest(
+        project_id=_PID,
+        items=items,
+        mode="single-turn",
+        chunk_size=4,
+        recover_stragglers=True,
+    )
+    res = await lumen_agent_batch.run_agent_batch(tmp_path, req, settings=_settings(tmp_path))
+    assert res.status == "completed"
+    assert [it.media_id for it in res.items] == [_MID_1, _MID_2]
+    get_thread_mock.assert_awaited_once()
+
 

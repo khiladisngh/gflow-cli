@@ -170,6 +170,8 @@ def _load_validated_inputs(
     thread_id: str | None,
     approve_spend: bool,
     max_credits: int,
+    pool_refs: bool = False,
+    chunk_size: int = lumen_agent_batch.DEFAULT_CHUNK_SIZE,
     is_json: bool,
 ) -> tuple[tuple[lumen_agent_batch.AgentBatchItem, ...], lumen_agent_batch.AgentBatchMode]:
     if (manifest_file is not None) == bool(prompts):
@@ -196,6 +198,8 @@ def _load_validated_inputs(
             separate_threads=separate_threads,
             shared_refs=refs,
             shared_characters=characters,
+            pool_refs=pool_refs,
+            chunk_size=chunk_size,
         )
     except ValueError as exc:
         _reject_usage(str(exc), is_json=is_json)
@@ -234,10 +238,22 @@ def _load_validated_inputs(
 )
 @click.option(
     "--chunk-size",
-    type=click.IntRange(1, 8),
+    type=click.IntRange(1, lumen_agent_batch.MAX_CHUNK_SIZE),
     default=4,
     show_default=True,
-    help="Items per turn in single-turn mode (1..8).",
+    help=f"Items per turn in single-turn mode (1..{lumen_agent_batch.MAX_CHUNK_SIZE}).",
+)
+@click.option(
+    "--pool-refs",
+    is_flag=True,
+    default=False,
+    help=f"Pool differing per-item refs per turn (up to {lumen_agent_batch.MAX_TURN_REFS} unique refs) and bind inline {{refN}} chips automatically.",
+)
+@click.option(
+    "--recover-stragglers/--no-recover-stragglers",
+    default=True,
+    show_default=True,
+    help="Re-query remote Agent thread (mrlkwd) when WebChannel closes before all async outputs finish.",
 )
 @click.option(
     "--thread",
@@ -337,6 +353,8 @@ def batch_command(
     prompts: tuple[str, ...],
     mode: str,
     chunk_size: int,
+    pool_refs: bool,
+    recover_stragglers: bool,
     thread_id: str | None,
     separate_threads: bool,
     default_model: str,
@@ -367,6 +385,8 @@ def batch_command(
         thread_id=thread_id,
         approve_spend=approve_spend,
         max_credits=max_credits,
+        pool_refs=pool_refs,
+        chunk_size=chunk_size,
         is_json=is_json,
     )
     profile_name = _resolve_profile(profile)
@@ -390,6 +410,8 @@ def batch_command(
         max_credits=max_credits,
         timeout_s=float(timeout_s),
         profile_name=profile_name,
+        pool_refs=pool_refs,
+        recover_stragglers=recover_stragglers,
     )
 
     async def _act() -> None:
