@@ -687,17 +687,44 @@ def _emit_upscale_batch_result(
 
 # This is made by Lumen.
 @spends_credits(False)
+def _parse_jitter_range(raw: str | None) -> tuple[float, float]:
+    """Parse ``--jitter`` as ``MIN-MAX`` or a single float (``0`` disables pacing)."""
+    if raw is None or not raw.strip():
+        return lumen_image_upscale._DEFAULT_JITTER_RANGE
+    cleaned = raw.strip()
+    if "-" in cleaned:
+        parts = cleaned.split("-", 1)
+        try:
+            lo, hi = float(parts[0]), float(parts[1])
+        except ValueError as exc:
+            msg = f"Invalid --jitter value {raw!r}; expected 'MIN-MAX' (e.g. '5-10') or '0'."
+            raise click.BadParameter(msg) from exc
+        if lo < 0 or hi < 0:
+            msg = f"Invalid --jitter value {raw!r}; bounds must be >= 0."
+            raise click.BadParameter(msg)
+        return (min(lo, hi), max(lo, hi))
+    try:
+        val = float(cleaned)
+    except ValueError as exc:
+        msg = f"Invalid --jitter value {raw!r}; expected 'MIN-MAX' (e.g. '5-10') or '0'."
+        raise click.BadParameter(msg) from exc
+    if val < 0:
+        msg = f"Invalid --jitter value {raw!r}; value must be >= 0."
+        raise click.BadParameter(msg)
+    return (val, val)
+
+
 @click.command(
     "upscale-batch",
-    short_help="Batch-upscale images (2K/4K) in one session via concurrent direct SPrCad.",
+    short_help="Batch-upscale images (2K/4K/8K) in one session with WAF-safe pacing.",
     help=(
-        "Upscale multiple Flow images to 2K or 4K in a single browser session (0 credits; "
-        "4K requires Flow Ultra).\n\n"
-        "Reuses one headless browser and session shell across the entire batch, sending "
-        "concurrent direct ``SPrCad`` batchexecute requests bounded by ``--concurrency`` "
-        "(default 4, max 6) with automatic same-browser UI fallback if direct ``SPrCad`` "
-        "hits wire drift. Already-saved files in ``--out`` are skipped unless ``--overwrite`` "
-        "is passed.\n\n"
+        "Upscale multiple Flow images to 2K, 4K, or 8K in a single browser session (0 credits; "
+        "4K/8K require Flow Ultra).\n\n"
+        "Reuses one browser and session shell across the batch, defaulting to sequential "
+        "``--concurrency 1`` with random ``--jitter 5-10`` seconds between upscales so Flow's "
+        "reCAPTCHA cadence WAF is not triggered. Any WAF refusal (exit 10) aborts the batch "
+        "immediately without retrying. Already-saved files in ``--out`` are skipped unless "
+        "``--overwrite`` is passed.\n\n"
         "\b\n"
         "Examples:\n"
         "  gflow image upscale-batch <uuid1> <uuid2> --scale 4k --project <pid> --out ./4k\n"
@@ -736,10 +763,17 @@ def _emit_upscale_batch_result(
 @click.option(
     "--concurrency",
     "concurrency",
-    default=4,
+    default=1,
     show_default=True,
     type=click.IntRange(1, 6),
-    help="Maximum concurrent direct SPrCad upscale requests (1-6).",
+    help="Maximum concurrent SPrCad requests (1-6; default 1 stays under WAF cadence).",
+)
+@click.option(
+    "--jitter",
+    "jitter",
+    default="5-10",
+    show_default=True,
+    help="Random pause in seconds between upscales ('MIN-MAX', e.g. '5-10', or '0' to disable).",
 )
 @click.option(
     "--overwrite",
@@ -763,14 +797,16 @@ def upscale_batch_subcommand(  # NOSONAR(S107) - one parameter per Click option
     project_id: str | None,
     out: Path | None,
     concurrency: int,
+    jitter: str,
     overwrite: bool,
     transport: str | None,
     profile: str | None,
     output_format: str = "table",
     as_json: bool = False,
 ) -> None:
-    """Upscale a batch of Flow images to 2K or 4K in one browser session (0 credits)."""
+    """Upscale a batch of Flow images to 2K, 4K, or 8K in one browser session (0 credits)."""
     resolved_ids = _load_batch_media_ids(media_ids, ids_file)
+    jitter_range = _parse_jitter_range(jitter)
     profile_name = _resolve_profile(profile)
     resolved_project = default_project(project_id, None, profile_name)
     if resolved_project is None:
@@ -792,6 +828,7 @@ def upscale_batch_subcommand(  # NOSONAR(S107) - one parameter per Click option
             scale_label=scale_label,
             out_dir=out_dir,
             concurrency=concurrency,
+            jitter_range=jitter_range,
             overwrite=overwrite,
             transport=transport,
             settings=settings,

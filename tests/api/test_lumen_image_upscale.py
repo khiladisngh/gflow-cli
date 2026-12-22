@@ -22,7 +22,12 @@ from gflow_cli.api import flow_wire
 from gflow_cli.api.image_upscale import TargetResolution
 from gflow_cli.api.transports import lumen_image_upscale
 from gflow_cli.cli import main
-from gflow_cli.errors import ConfigurationError, UpscaleUnavailableError, WireFormatError
+from gflow_cli.errors import (
+    ConfigurationError,
+    UpscaleUnavailableError,
+    WafRejectionError,
+    WireFormatError,
+)
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -161,6 +166,7 @@ async def test_upsample_images_batch_skips_valid_cached_and_runs_concurrent_dire
 
     def handler(request: httpx.Request) -> httpx.Response:
         assert request.url.params.get("rpcids") == "SPrCad"
+        assert request.url.params.get("source-path") == f"/project/{PID}"
         qs = parse_qs(request.content.decode("utf-8"))
         inner = json.loads(json.loads(qs["f.req"][0])[0][0][1])
         seen_ids.append(inner[0])
@@ -188,6 +194,7 @@ async def test_upsample_images_batch_skips_valid_cached_and_runs_concurrent_dire
         scale_label="4k",
         out_dir=out_dir,
         concurrency=3,
+        jitter_range=(0.0, 0.0),
         active_client=_FakeClient(page),  # type: ignore[arg-type]
         http_transport=httpx.MockTransport(handler),
     )
@@ -249,6 +256,7 @@ async def test_upsample_images_batch_falls_back_to_same_browser_ui_on_wire_drift
         scale_label="4k",
         out_dir=tmp_path / "4k",
         concurrency=2,
+        jitter_range=(0.0, 0.0),
         active_client=_FakeClient(page),  # type: ignore[arg-type]
         http_transport=httpx.MockTransport(handler),
     )
@@ -377,4 +385,156 @@ def test_cli_image_upscale_batch_ids_file_json(
     assert data["charged"] == "no"
     assert captured["media_ids"] == (U1, U2)
     assert captured["concurrency"] == 4
+    assert captured["jitter_range"] == (5.0, 10.0)
     assert captured["target_resolution"] is TargetResolution.RES_4K
+
+
+@pytest.mark.asyncio
+async def test_upsample_images_batch_halts_immediately_on_waf_with_zero_ui_fallback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """WafRejectionError on SPrCad must abort instantly with zero UI retry."""
+    http_calls = 0
+
+    def waf_reply() -> str:
+        err_info = [
+            "type.googleapis.com/google.rpc.ErrorInfo",
+            ["PUBLIC_ERROR_UNUSUAL_ACTIVITY"],
+        ]
+        err_frame = json.dumps(
+            [
+                [
+                    "wrb.fr",
+                    "SPrCad",
+                    None,
+                    None,
+                    None,
+                    [7, None, [err_info]],
+                    "generic",
+                ]
+            ]
+        )
+        return f")]}}'\n\n{len(err_frame)}\n{err_frame}\n"
+
+    def handler(_request: httpx.Request) -> httpx.Response:
+        nonlocal http_calls
+        http_calls += 1
+        return httpx.Response(200, text=waf_reply())
+
+    ui_calls: list[str] = []
+
+    async def fake_ui(*_a: Any, media_id: str, **_k: Any) -> bytes:
+        ui_calls.append(media_id)
+        return _make_jpeg(2752, 4896)
+
+    page = _FakePage()
+    tokens = _FakeTokens()
+    monkeypatch.setattr(
+        lumen_image_upscale,
+        "_mint_handles",
+        lambda _c, _p: (page, tokens, lumen_image_upscale.asyncio.Lock()),
+    )
+
+    async def fake_shell(_hc: Any, _page: Any, _pdir: Any) -> flow_wire.Tokens:
+        return flow_wire.Tokens(at="at-tok", fsid="sid-1", bl="boq_test")
+
+    monkeypatch.setattr(lumen_image_upscale, "_shell", fake_shell)
+    monkeypatch.setattr(lumen_image_upscale, "upscale_image_migrated", fake_ui)
+
+    with pytest.raises(WafRejectionError):
+        await lumen_image_upscale.upsample_images_batch(
+            tmp_path / "profile",
+            media_ids=[U1, U2, U3],
+            project_id=PID,
+            target_resolution=TargetResolution.RES_4K,
+            scale_label="4k",
+            out_dir=tmp_path / "4k",
+            concurrency=1,
+            jitter_range=(0.0, 0.0),
+            active_client=_FakeClient(page),  # type: ignore[arg-type]
+            http_transport=httpx.MockTransport(handler),
+        )
+
+    assert http_calls == 1
+    assert ui_calls == []
+
+
+@pytest.mark.asyncio
+async def test_upsample_images_batch_raises_waf_on_403_unusual_activity(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(403, text="PUBLIC_ERROR_UNUSUAL_ACTIVITY")
+
+    page = _FakePage()
+    tokens = _FakeTokens()
+    monkeypatch.setattr(
+        lumen_image_upscale,
+        "_mint_handles",
+        lambda _c, _p: (page, tokens, lumen_image_upscale.asyncio.Lock()),
+    )
+
+    async def fake_shell(_hc: Any, _page: Any, _pdir: Any) -> flow_wire.Tokens:
+        return flow_wire.Tokens(at="at-tok", fsid="sid-1", bl="boq_test")
+
+    monkeypatch.setattr(lumen_image_upscale, "_shell", fake_shell)
+
+    with pytest.raises(WafRejectionError):
+        await lumen_image_upscale.upsample_images_batch(
+            tmp_path / "profile",
+            media_ids=[U1, U2],
+            project_id=PID,
+            target_resolution=TargetResolution.RES_4K,
+            scale_label="4k",
+            out_dir=tmp_path / "4k",
+            concurrency=1,
+            jitter_range=(0.0, 0.0),
+            active_client=_FakeClient(page),  # type: ignore[arg-type]
+            http_transport=httpx.MockTransport(handler),
+        )
+
+
+@pytest.mark.asyncio
+async def test_upsample_images_batch_applies_between_item_jitter_in_sequential_mode(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    jpeg_4k = _make_jpeg(2752, 4896)
+    sleeps: list[float] = []
+
+    async def fake_sleep(sec: float) -> None:
+        sleeps.append(sec)
+
+    monkeypatch.setattr(lumen_image_upscale.asyncio, "sleep", fake_sleep)
+
+    def handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, text=_sprcad_reply(jpeg_4k))
+
+    page = _FakePage()
+    tokens = _FakeTokens()
+    monkeypatch.setattr(
+        lumen_image_upscale,
+        "_mint_handles",
+        lambda _c, _p: (page, tokens, lumen_image_upscale.asyncio.Lock()),
+    )
+
+    async def fake_shell(_hc: Any, _page: Any, _pdir: Any) -> flow_wire.Tokens:
+        return flow_wire.Tokens(at="at-tok", fsid="sid-1", bl="boq_test")
+
+    monkeypatch.setattr(lumen_image_upscale, "_shell", fake_shell)
+
+    res = await lumen_image_upscale.upsample_images_batch(
+        tmp_path / "profile",
+        media_ids=[U1, U2, U3],
+        project_id=PID,
+        target_resolution=TargetResolution.RES_4K,
+        scale_label="4k",
+        out_dir=tmp_path / "4k",
+        concurrency=1,
+        jitter_range=(6.0, 9.0),
+        active_client=_FakeClient(page),  # type: ignore[arg-type]
+        http_transport=httpx.MockTransport(handler),
+    )
+
+    assert res.succeeded == 3
+    assert len(sleeps) == 2
+    assert all(6.0 <= s <= 9.0 for s in sleeps)

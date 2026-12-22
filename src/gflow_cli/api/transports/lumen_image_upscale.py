@@ -17,6 +17,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import io
+import random
 import time
 from dataclasses import dataclass
 from datetime import date
@@ -29,6 +30,7 @@ import structlog
 from gflow_cli.api.generation_route import Route, plan_visibility
 from gflow_cli.api.image_upscale import TargetResolution
 from gflow_cli.api.submit_policy import BrowserVisibility, DirectAttemptEnded
+from gflow_cli.api.transports.batchexecute import UNUSUAL_ACTIVITY_REASON
 from gflow_cli.api.transports.direct_http._gateway import _CONNECT_ERRORS, _client, _post_request
 from gflow_cli.api.transports.direct_http._mint import PageTokenSource
 from gflow_cli.api.transports.direct_http._session import _session_headers, _shell
@@ -47,6 +49,7 @@ from gflow_cli.errors import (
     GFlowError,
     RateLimitError,
     UpscaleUnavailableError,
+    WafRejectionError,
     WireFormatError,
 )
 from gflow_cli.paths import extension_from_magic
@@ -64,7 +67,15 @@ _SPRCAD_RECAPTCHA_ACTION = "IMAGE_GENERATION"
 _SPRCAD_TIMEOUT_S = 120.0
 _MIN_CONCURRENCY = 1
 _MAX_CONCURRENCY = 6
+_DEFAULT_CONCURRENCY = 1
+_DEFAULT_JITTER_RANGE: tuple[float, float] = (5.0, 10.0)
 _STAGGER_S = 0.25
+_FATAL_UPSCALE_ERRORS = (
+    AuthExpiredError,
+    UpscaleUnavailableError,
+    RateLimitError,
+    WafRejectionError,
+)
 
 # Wire resolution enum in `SPrCad` payload `[media_id, scale_enum, ctx]`:
 # 2K = 1, 4K = 2, 8K = 3 (UPSAMPLE_IMAGE_RESOLUTION_E, Ultra 0 credits).
@@ -194,7 +205,7 @@ def decode_sprcad_image_bytes(
     target_resolution: TargetResolution,
 ) -> tuple[bytes, str, int | None, int | None]:
     """Decode and magic-byte + resolution verify an ``SPrCad`` batchexecute reply."""
-    scale = "4K" if target_resolution == TargetResolution.RES_4K else "2K"
+    scale = target_resolution.label
     b64_val = _sprcad_b64(reply_text, scale)
     if not b64_val:
         raise WireFormatError(
@@ -315,7 +326,7 @@ async def _direct_sprcad_once(
         recaptcha_token=tok,
         at_token=shell.at,
     )
-    source_path = f"/project/{project_id}/edit/{media_id}"
+    source_path = f"/project/{project_id}"
     req = _post_request(IMAGE_UPSCALE_RPC, source_path, shell, headers, body)
     try:
         resp = await hc.send(req)
@@ -333,6 +344,13 @@ async def _direct_sprcad_once(
             route=f"batchexecute:{IMAGE_UPSCALE_RPC}",
         )
     if resp.status_code == 403:
+        if UNUSUAL_ACTIVITY_REASON in (resp.text or ""):
+            raise WafRejectionError(
+                detail=f"SPrCad HTTP 403: {UNUSUAL_ACTIVITY_REASON}",
+                route=f"batchexecute:{IMAGE_UPSCALE_RPC}",
+                status=403,
+                charged="no",
+            )
         if target_resolution is TargetResolution.RES_4K:
             raise UpscaleUnavailableError(
                 detail="4K upscale rejected (HTTP 403) — requires a Flow Ultra subscription",
@@ -360,18 +378,20 @@ async def upsample_images_batch(
     target_resolution: TargetResolution,
     scale_label: str,
     out_dir: Path,
-    concurrency: int = 4,
+    concurrency: int = _DEFAULT_CONCURRENCY,
+    jitter_range: tuple[float, float] = _DEFAULT_JITTER_RANGE,
     overwrite: bool = False,
     transport: str | None = None,
     settings: Settings | None = None,
     active_client: FlowApiClient | None = None,
     http_transport: httpx.AsyncBaseTransport | None = None,
 ) -> UpscaleBatchResult:
-    """Upscale ``media_ids`` in one browser session via concurrent direct ``SPrCad``.
+    """Upscale ``media_ids`` in one browser session via paced ``SPrCad`` or UI download menu.
 
-    Reuses a single headless browser + session shell across the whole batch, bounding
-    in-flight ``SPrCad`` RPCs to ``concurrency`` (1..6). Falls back per-item to the
-    migrated editor UI on the same open browser if direct ``SPrCad`` returns wire drift.
+    Reuses a single browser + session shell across the batch, defaulting to sequential
+    ``concurrency=1`` with random human-paced jitter between items to avoid tripping Flow's
+    reCAPTCHA cadence WAF. Any ``WafRejectionError``, ``RateLimitError``, ``AuthExpiredError``,
+    or ``UpscaleUnavailableError`` halts the batch immediately with zero retries.
     """
     from gflow_cli.api.client import FlowApiClient  # noqa: PLC0415
 
@@ -384,7 +404,9 @@ async def upsample_images_batch(
     if not is_media_uuid(project_id):
         raise ConfigurationError(f"--project must be a bare UUID; got {project_id!r}")
 
-    cap = max(_MIN_CONCURRENCY, min(_MAX_CONCURRENCY, int(concurrency or 4)))
+    cap = max(_MIN_CONCURRENCY, min(_MAX_CONCURRENCY, int(concurrency or _DEFAULT_CONCURRENCY)))
+    j_lo, j_hi = max(0.0, float(jitter_range[0])), max(0.0, float(jitter_range[1]))
+    resolved_jitter = (min(j_lo, j_hi), max(j_lo, j_hi))
     resolved_settings = settings or get_settings()
     use_ui_only = (transport or "").strip().lower() == "ui_automation"
 
@@ -420,6 +442,7 @@ async def upsample_images_batch(
             scale_label=scale_label,
             out_dir=out_dir,
             concurrency=cap,
+            jitter_range=resolved_jitter,
             use_ui_only=use_ui_only,
             transport=transport,
             settings=resolved_settings,
@@ -450,6 +473,7 @@ async def _run_pending_upscales(
     scale_label: str,
     out_dir: Path,
     concurrency: int,
+    jitter_range: tuple[float, float],
     use_ui_only: bool,
     transport: str | None,
     settings: Settings,
@@ -473,6 +497,7 @@ async def _run_pending_upscales(
             scale_label=scale_label,
             out_dir=out_dir,
             concurrency=concurrency,
+            jitter_range=jitter_range,
             use_ui_only=use_ui_only,
             http_transport=http_transport,
             items_by_id=items_by_id,
@@ -495,6 +520,7 @@ async def _run_pending_upscales(
             scale_label=scale_label,
             out_dir=out_dir,
             concurrency=concurrency,
+            jitter_range=jitter_range,
             use_ui_only=use_ui_only,
             http_transport=http_transport,
             items_by_id=items_by_id,
@@ -517,6 +543,7 @@ class _BatchSession:
     scale_label: str
     day_dir: Path
     concurrency: int
+    jitter_range: tuple[float, float]
     shell: Any
     direct_enabled: bool
     fatal_error: list[BaseException]
@@ -581,7 +608,7 @@ async def _try_direct_item(
             target_resolution=session.target_resolution,
         )
         return payload, None, False
-    except (AuthExpiredError, UpscaleUnavailableError, RateLimitError) as exc:
+    except _FATAL_UPSCALE_ERRORS as exc:
         session.fatal_error.append(exc)
         session.items_by_id[mid] = _failed_item(mid, "direct_http", time.monotonic() - t0, exc)
         return None, None, True
@@ -614,7 +641,7 @@ async def _try_ui_item(
             # switch remaining items cleanly to single-browser UI reuse.
             session.direct_enabled = False
         return raw, ext, w, h
-    except (AuthExpiredError, UpscaleUnavailableError) as exc:
+    except _FATAL_UPSCALE_ERRORS as exc:
         session.fatal_error.append(exc)
         session.items_by_id[mid] = _failed_item(mid, used_transport, time.monotonic() - t0, exc)
         return None
@@ -623,12 +650,25 @@ async def _try_ui_item(
         return None
 
 
+def _sample_jitter(jitter_range: tuple[float, float]) -> float:
+    lo, hi = jitter_range
+    if hi <= 0.0:
+        return 0.0
+    if lo >= hi:
+        return lo
+    return random.uniform(lo, hi)  # noqa: S311 - pacing jitter, not crypto
+
+
 async def _upscale_one_item(session: _BatchSession, idx: int, mid: str) -> None:
     if session.fatal_error:
         session.items_by_id[mid] = _aborted_item(mid, session.fatal_error[0])
         return
-    if idx > 0 and session.direct_enabled:
-        await asyncio.sleep(_STAGGER_S * min(idx, session.concurrency))
+    if idx > 0:
+        delay = _sample_jitter(session.jitter_range)
+        if delay <= 0.0 and session.direct_enabled and session.concurrency > 1:
+            delay = _STAGGER_S * min(idx, session.concurrency)
+        if delay > 0.0:
+            await asyncio.sleep(delay)
     t0 = time.monotonic()
     async with session.sem:
         if session.fatal_error:
@@ -642,6 +682,9 @@ async def _upscale_one_item(session: _BatchSession, idx: int, mid: str) -> None:
             if fatal:
                 return
         if payload is None:
+            if session.fatal_error:
+                session.items_by_id[mid] = _aborted_item(mid, session.fatal_error[0])
+                return
             used_transport = "ui_fallback" if direct_exc is not None else "ui_automation"
             payload = await _try_ui_item(session, idx, mid, t0, direct_exc)
             if payload is None:
@@ -670,6 +713,7 @@ async def _execute_in_client(
     scale_label: str,
     out_dir: Path,
     concurrency: int,
+    jitter_range: tuple[float, float],
     use_ui_only: bool,
     http_transport: httpx.AsyncBaseTransport | None,
     items_by_id: dict[str, UpscaleBatchItem],
@@ -698,23 +742,31 @@ async def _execute_in_client(
             scale_label=scale_label,
             day_dir=day_dir,
             concurrency=concurrency,
+            jitter_range=jitter_range,
             shell=shell,
             direct_enabled=direct_enabled,
             fatal_error=fatal_error,
             items_by_id=items_by_id,
         )
-        # Probe item 0 first when running direct_http so if SPrCad wire/tier fails,
-        # we detect it before fanning out concurrent requests.
-        if session.direct_enabled and len(pending) > 1:
+        if concurrency <= 1 or not session.direct_enabled:
+            for i, mid in enumerate(pending):
+                if fatal_error:
+                    items_by_id[mid] = _aborted_item(mid, fatal_error[0])
+                    continue
+                await _upscale_one_item(session, i, mid)
+        elif len(pending) > 1:
+            # Probe item 0 first when running concurrent direct_http so wire/WAF failures
+            # stop before fanning out remaining requests.
             await _upscale_one_item(session, 0, pending[0])
             if not fatal_error:
                 await asyncio.gather(
                     *(_upscale_one_item(session, i, mid) for i, mid in enumerate(pending[1:], 1))
                 )
+            else:
+                for mid in pending[1:]:
+                    items_by_id[mid] = _aborted_item(mid, fatal_error[0])
         else:
-            await asyncio.gather(
-                *(_upscale_one_item(session, i, mid) for i, mid in enumerate(pending))
-            )
+            await _upscale_one_item(session, 0, pending[0])
 
     if fatal_error:
         raise fatal_error[0]
