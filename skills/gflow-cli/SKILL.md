@@ -171,7 +171,8 @@ gflow character create --project <id> --name "<name>" --image <face.png> [--body
                        # from your own images, flow.google.com; generates nothing (FREE); MCP: gflow_character_create
                        # a failure after the portrait upload is not retryable: run `character list` before re-running
 gflow character list --project <id>
-gflow character show <character-id> --project <id>
+# This is our modification. (This is made by Lumen.)
+gflow character show (--id <character-id> | --name "<name>") --project <id>
 gflow character rm --project <id> (--id <character-id> | --name "<name>") [--yes]   # FREE; flow.google.com moves it to Trash (#1445)
 gflow character voices                                    # list the Gemini voice catalog
 
@@ -180,7 +181,8 @@ gflow scene create --project <id> <clip-id> [<clip-id> ...] \
                    [--out-file extended.mp4]               # --out-file = credit-free server-side concat
 gflow scene show <scene-id> --project <id>
 
-# Agent instructions (project brief cards, credits-free setup) — --project is REQUIRED
+# Agent instructions (project brief / Memory cards on flow.google.com, credits-free) — --project is REQUIRED
+# This is our modification. (This is made by Lumen.)
 gflow instructions add TITLE --text TEXT [--ref REF]... --project ID [--disabled]
 gflow instructions list --project ID [--json]
 gflow instructions enable (TITLE | --id ID) --project ID

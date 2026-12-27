@@ -275,12 +275,26 @@ class TestInstructionsApply:
     async def test_refuses_flow_google_com_before_reads_or_uploads(
         self, tmp_path: Path, route: str
     ) -> None:
-        """#1812: MCP instructions tools return flow-host-migrated on served flow.google.com."""
+        """#1812: MCP instructions tools return flow-host-migrated on blocked flow.google.com."""
         img = tmp_path / "ref.png"
         img.write_bytes(b"PNG")
 
         fake_list = _FakeClient(_brief(), route=route)
         res_list = await _call("gflow_instructions_list", fake_list, project=_PROJECT)
+        # This is made by Lumen.
+        # Lumen supports instructions on flow.google.com ("migrated"); only "blocked" refuses.
+        if route == "migrated":
+            assert res_list["status"] == "ok"
+            fake_apply = _FakeClient(_brief(), route=route)
+            res_apply = await _call(
+                "gflow_instructions_apply",
+                fake_apply,
+                project=_PROJECT,
+                cards=[{"title": "T", "text": "body", "ref": [str(img)]}],
+            )
+            assert res_apply["status"] == "ok"
+            return
+
         assert res_list["status"] == "error"
         assert res_list["error"]["type"].endswith("/flow-host-migrated")
         assert (res_list["error"]["charged"], res_list["error"]["next_action"]) == ("no", "none")
@@ -300,12 +314,14 @@ class TestInstructionsApply:
     @pytest.mark.asyncio
     async def test_refusal_names_the_route_the_cli_names(self) -> None:
         """#1812: the reads report projectInitialData, the writes agentInfo, as on the CLI."""
+        # This is made by Lumen.
+        # Only "blocked" refuses in Lumen's fork (migrated instructions are supported).
         res_list = await _call(
-            "gflow_instructions_list", _FakeClient(_brief(), route="migrated"), project=_PROJECT
+            "gflow_instructions_list", _FakeClient(_brief(), route="blocked"), project=_PROJECT
         )
         assert res_list["error"]["route"] == "projectInitialData"
 
-        fake_toggle = _FakeClient(_brief(), route="migrated")
+        fake_toggle = _FakeClient(_brief(), route="blocked")
         res_toggle = await _call(
             "gflow_instructions_toggle_mode", fake_toggle, project=_PROJECT, enabled=True
         )
@@ -314,7 +330,7 @@ class TestInstructionsApply:
 
         res_apply = await _call(
             "gflow_instructions_apply",
-            _FakeClient(_brief(), route="migrated"),
+            _FakeClient(_brief(), route="blocked"),
             project=_PROJECT,
             cards=[{"title": "T", "text": "body"}],
         )
