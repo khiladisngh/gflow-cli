@@ -1445,9 +1445,7 @@ async def edit_image(
             aspect=request.aspect.value if request.aspect is not None else "original",
             images=items,
             charged=(
-                "no"
-                if request.model in (Model.NARWHAL, Model.BELUGA_THINKING_MED)
-                else "yes"
+                "no" if request.model in (Model.NARWHAL, Model.BELUGA_THINKING_MED) else "yes"
             ),
         )
 

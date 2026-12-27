@@ -85,7 +85,7 @@ console = Console()
 _CmdFn = TypeVar("_CmdFn", bound="Callable[..., Any]")
 
 # This is made by Lumen.
-_CAMERA_MODELS: tuple[str, ...] = ("omni-1.2", "omni-1.2-flash", "omni-flash")
+_CAMERA_MODELS: tuple[str, ...] = ("omni-1.2", "omni-1.2-flash")
 _VIDEO_ASPECT_TO_CLI: dict[Aspect, str] = {
     Aspect.PORTRAIT: "9:16",
     Aspect.LANDSCAPE: "16:9",
@@ -165,7 +165,8 @@ def lumen_r2v_ref_option(func: _CmdFn) -> _CmdFn:
         required=False,
         type=str,
         help=(
-            "Reference image (local path or UUID; repeat). Caps: omni-1.2=10, omni-flash=7, veo=3."
+            "Reference image (local path or UUID; repeat). "
+            "Caps: omni-1.2-flash=7, veo-lite/veo-lite-lp=3."
         ),
     )(func)
 

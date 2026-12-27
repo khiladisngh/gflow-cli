@@ -273,7 +273,7 @@ def test_prompt_builders_include_overrides_and_preserve_mentions() -> None:
     items = (
         lumen_agent_batch.AgentBatchItem(id="mug", prompt="Bright red mug", aspect_ratio="1:1"),
         lumen_agent_batch.AgentBatchItem(
-            id="wide", prompt="Glowing lantern", aspect_ratio="16:9", model="Nano Banana Pro"
+            id="wide", prompt="Glowing lantern", aspect_ratio="16:9", model="Nano Banana 3"
         ),
     )
     chunk_prompt = lumen_agent_batch.build_chunk_prompt(
@@ -282,7 +282,7 @@ def test_prompt_builders_include_overrides_and_preserve_mentions() -> None:
     assert "Generate exactly 2 separate, distinct images" in chunk_prompt
     assert 'Use image model "Nano Banana 2.1" and aspect ratio 1:1' in chunk_prompt
     assert "1. Bright red mug" in chunk_prompt
-    assert "2. Glowing lantern (model: Nano Banana Pro, aspect ratio: 16:9)" in chunk_prompt
+    assert "2. Glowing lantern (model: Nano Banana 3, aspect ratio: 16:9)" in chunk_prompt
 
     single_item = lumen_agent_batch.AgentBatchItem(
         id="c1", prompt="Put @Penny holding {ref} on a rooftop"
@@ -937,7 +937,9 @@ def test_cli_agent_batch_json_id_table_report_and_cp1252(
 
 def test_agent_batch_normalizes_nano3_cli_alias() -> None:
     single = [lumen_agent_batch.AgentBatchItem(id="one", prompt="Neon rain alley")]
-    chunk = lumen_agent_batch.build_chunk_prompt(single, default_model="nano3", default_aspect="9:16")
+    chunk = lumen_agent_batch.build_chunk_prompt(
+        single, default_model="nano3", default_aspect="9:16"
+    )
     assert 'Use image model "Nano Banana 3" and aspect ratio 9:16' in chunk
     per_item = lumen_agent_batch.build_per_item_prompt(
         lumen_agent_batch.AgentBatchItem(id="two", prompt="Wet rooftop", model="nano-banana-3"),
@@ -1054,3 +1056,7 @@ async def test_run_agent_batch_recovers_stragglers_via_thread_show(
     get_thread_mock.assert_awaited_once()
 
 
+def test_agent_batch_refuses_retired_image_models() -> None:
+    single = [lumen_agent_batch.AgentBatchItem(id="one", prompt="Neon alley", model="nano-pro")]
+    with pytest.raises(ConfigurationError, match="retired image model"):
+        lumen_agent_batch.build_chunk_prompt(single)

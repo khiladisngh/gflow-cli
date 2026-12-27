@@ -1620,7 +1620,6 @@ async def run_manifest_image_batch(
                 recorder=recorder,
             )
 
-
         # Single delegation — transport handles editor/listener/jitter logic.
         batch_start = time.monotonic()
         last_submit_ts: float | None = None

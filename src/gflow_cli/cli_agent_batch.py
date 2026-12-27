@@ -247,13 +247,19 @@ def _load_validated_inputs(
     "--pool-refs",
     is_flag=True,
     default=False,
-    help=f"Pool differing per-item refs per turn (up to {lumen_agent_batch.MAX_TURN_REFS} unique refs) and bind inline {{refN}} chips automatically.",
+    help=(
+        f"Pool differing per-item refs per turn (up to "
+        f"{lumen_agent_batch.MAX_TURN_REFS} unique refs) and bind inline {{refN}} chips."
+    ),
 )
 @click.option(
     "--recover-stragglers/--no-recover-stragglers",
     default=True,
     show_default=True,
-    help="Re-query remote Agent thread (mrlkwd) when WebChannel closes before all async outputs finish.",
+    help=(
+        "Re-query remote Agent thread (mrlkwd) when WebChannel closes "
+        "before all async outputs finish."
+    ),
 )
 @click.option(
     "--thread",

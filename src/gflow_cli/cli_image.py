@@ -196,56 +196,13 @@ def _validate_entity_ids(
     return value
 
 
+# This is made by Lumen.
 def _project_and_entity_options(*, single_prompt: bool) -> Callable[[_CmdFn], _CmdFn]:
-    """Shared `--project` / `--reference-entity` / `--reference-entity-name` options.
-
-    Applied to both `t2i` and `i2i` so the (identical) option definitions live in one
-    place. ``single_prompt`` marks t2i, which takes several prompts: its
-    ``--reference-entity`` help gets the single-prompt-only note and its ``--project``
-    help says a multi-prompt run uses that project.
-    """
-    note = " Single-prompt only." if single_prompt else ""
-    project_note = " With several prompts, every prompt runs in it." if single_prompt else ""
-
-    def decorator(func: _CmdFn) -> _CmdFn:
-        # This is made by Lumen.
-        func = _lumen_img.lumen_character_option(func)
-        func = click.option(
-            "--reference-entity-name",
-            "reference_entity_names",
-            multiple=True,
-            help="Character display name paired with --reference-entity (UI picker fallback).",
-        )(func)
-        func = click.option(
-            "--reference-entity",
-            "reference_entities",
-            multiple=True,
-            callback=_validate_entity_ids,
-            help=(
-                "Flow CHARACTER entity id to reference for consistency (repeatable). "
-                "The entity must live in the --project you target." + note
-            ),
-        )(func)
-        func = click.option(
-            "--project-name",
-            "--project-title",
-            "project_name",
-            default=None,
-            help="Human-readable project title to use when creating a fresh Flow project.",
-        )(func)
-        return click.option(
-            "--project",
-            "project_id",
-            default=None,
-            callback=_validate_project_id,
-            help=(
-                "Generate in this existing Flow project id instead of creating a scratch "
-                "project. Required to reference locked entities/assets that live in a "
-                "specific project." + project_note
-            ),
-        )(func)
-
-    return decorator
+    return _lumen_img.project_and_entity_options(
+        single_prompt=single_prompt,
+        validate_entity_ids=_validate_entity_ids,
+        validate_project_id=_validate_project_id,
+    )
 
 
 console = Console()

@@ -1408,10 +1408,10 @@ def _raise_for_webchannel_failure(raw: dict[str, Any], *, timeout_s: float) -> N
             route="agent:webchannel",
             charged="no",
         )
-    if status == 403:
+    if status == 403 or "PUBLIC_ERROR_UNUSUAL_ACTIVITY" in detail:
         raise WafRejectionError(
-            f"WebChannel {stage} returned HTTP 403: {detail}",
-            status=403,
+            f"WebChannel {stage} returned HTTP {status or 403}: {detail}",
+            status=status or 403,
             route="agent:webchannel",
             charged="no",
         )

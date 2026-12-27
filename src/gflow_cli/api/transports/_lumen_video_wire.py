@@ -1220,11 +1220,11 @@ def _splice_inline_mentions(
     text: str,
     regex: re.Pattern[str] | None,
     tokens: dict[str, tuple[str, object, int]],
-) -> tuple[list[object], set[int], set[int]]:
+) -> tuple[list[Any], set[int], set[int]]:
     """Split *text* on inline ``@`` mentions into interleaved text & chip segments."""
     if regex is None or not text:
         return [], set(), set()
-    parts: list[object] = []
+    parts: list[Any] = []
     used_refs: set[int] = set()
     used_chars: set[int] = set()
     pos = 0
@@ -1248,7 +1248,7 @@ def build_video_prompt_document(
     *,
     media_refs: Sequence[ResolvedMediaRef] = (),
     characters: Sequence[ResolvedCharacterRef] = (),
-) -> list[object]:
+) -> list[Any]:
     """Build Flow's ``hN`` prompt document ``[None, None, [parts]]`` (exact ``_.XK`` schema).
 
     Interleaves inline ``@ref1`` / ``@ref2`` / ``@<display_name>`` media chips and
@@ -1258,7 +1258,7 @@ def build_video_prompt_document(
     text = prompt.strip()
     regex, tokens = _inline_mention_patterns(media_refs, characters)
     inline_parts, used_refs, used_chars = _splice_inline_mentions(text, regex, tokens)
-    prefix: list[object] = [
+    prefix: list[Any] = [
         [None, [[ref.media_id, ref.display_name]]]
         for idx, ref in enumerate(media_refs)
         if idx not in used_refs
@@ -1268,8 +1268,11 @@ def build_video_prompt_document(
         if idx not in used_chars
     ]
     if inline_parts:
-        if prefix and isinstance(inline_parts[0], list) and len(inline_parts[0]) == 1:
-            first_txt = str(inline_parts[0][0])
+        first_part = (
+            cast("list[Any]", inline_parts[0]) if isinstance(inline_parts[0], list) else None
+        )
+        if prefix and first_part is not None and len(first_part) == 1:
+            first_txt = str(first_part[0])
             if first_txt and not first_txt.startswith(" "):
                 inline_parts[0] = [f" {first_txt}"]
         return [None, None, [prefix + inline_parts]]

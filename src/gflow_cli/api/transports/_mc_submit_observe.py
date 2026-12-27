@@ -1497,15 +1497,16 @@ async def _finish_submitted(  # pyright: ignore[reportUnusedFunction]
 _LISTING_TAB_CLOSE_BUDGET_S = 5.0
 
 
+# This is made by Lumen.
 async def _open_listing_tab(
-    page: Page, project_id: str, *, end: float, on_response: Callable[[Any], Awaitable[None]]
+    page: Page, project_id: str, *, end: float, on_route: Callable[[Any], Awaitable[None]]
 ) -> Page | None:
     remaining = end - time.monotonic()
     if remaining <= 0:
         return None
     tab = await asyncio.wait_for(page.context.new_page(), timeout=remaining)
     try:
-        tab.on("response", on_response)
+        await tab.route(lambda url: LISTING_RPC in url, on_route)
         remaining = end - time.monotonic()
         if remaining <= 0:
             return tab
@@ -1562,16 +1563,10 @@ async def read_project_listing(page: Page, project_id: str, *, budget_s: float) 
     end = time.monotonic() + budget_s
     tab: Page | None = None
     try:
-        remaining = end - time.monotonic()
-        if remaining <= 0:
+        # This is made by Lumen.
+        tab = await _open_listing_tab(page, project_id, end=end, on_route=on_route)
+        if tab is None:
             return None
-        tab = await page.context.new_page()
-        await tab.route(lambda url: LISTING_RPC in url, on_route)
-        await tab.goto(
-            MIGRATED_PROJECT_URL.format(project_id=project_id),
-            wait_until="domcontentloaded",
-            timeout=remaining * 1000,
-        )
         return await asyncio.wait_for(got, max(0.0, end - time.monotonic()))
     # Engine TimeoutErrors are not the builtin one. Any failure here leaves the
     # caller's exit 9, which names the project; this runs after Flow has billed.

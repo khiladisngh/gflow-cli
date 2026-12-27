@@ -65,8 +65,6 @@ _EDIT_MODELS: tuple[str, ...] = (
     "nano-banana-3",
     "nano_banana_3",
     "nanobanana3",
-    "nano-pro",
-    "nanopro",
     "nano2-lite",
 )
 _EDIT_ASPECTS: tuple[str, ...] = ("9:16", "16:9", "1:1", "4:3", "3:4")
@@ -78,18 +76,6 @@ _EDIT_ASPECTS: tuple[str, ...] = ("9:16", "16:9", "1:1", "4:3", "3:4")
 
 
 # This is made by Lumen.
-def lumen_upload_project_option(func: _CmdFn) -> _CmdFn:
-    """Attach Lumen's ``--project`` option to ``gflow image upload``."""
-    return click.option(
-        "--project",
-        "project_id",
-        default=None,
-        callback=_validate_project_id,
-        help="Existing Flow project id (skips project creation and reuses prior uploads).",
-    )(func)
-
-
-# This is made by Lumen.
 def lumen_character_option(func: _CmdFn) -> _CmdFn:
     """Attach Lumen's ``--character`` option (entity UUID or display name) to ``t2i`` / ``i2i``."""
     return click.option(
@@ -98,6 +84,57 @@ def lumen_character_option(func: _CmdFn) -> _CmdFn:
         multiple=True,
         help="Character entity UUID or display name to reference on flow.google.com (repeatable).",
     )(func)
+
+
+# This is made by Lumen.
+def project_and_entity_options(
+    *,
+    single_prompt: bool,
+    validate_entity_ids: Callable[..., Any],
+    validate_project_id: Callable[..., Any],
+) -> Callable[[_CmdFn], _CmdFn]:
+    """Shared ``--project`` / ``--reference-entity`` / ``--character`` options for t2i & i2i."""
+    note = " Single-prompt only." if single_prompt else ""
+    project_note = " With several prompts, every prompt runs in it." if single_prompt else ""
+
+    def decorator(func: _CmdFn) -> _CmdFn:
+        func = lumen_character_option(func)
+        func = click.option(
+            "--reference-entity-name",
+            "reference_entity_names",
+            multiple=True,
+            help="Character display name paired with --reference-entity (UI picker fallback).",
+        )(func)
+        func = click.option(
+            "--reference-entity",
+            "reference_entities",
+            multiple=True,
+            callback=validate_entity_ids,
+            help=(
+                "Flow CHARACTER entity id to reference for consistency (repeatable). "
+                "The entity must live in the --project you target." + note
+            ),
+        )(func)
+        func = click.option(
+            "--project-name",
+            "--project-title",
+            "project_name",
+            default=None,
+            help="Human-readable project title to use when creating a fresh Flow project.",
+        )(func)
+        return click.option(
+            "--project",
+            "project_id",
+            default=None,
+            callback=validate_project_id,
+            help=(
+                "Generate in this existing Flow project id instead of creating a scratch "
+                "project. Required to reference locked entities/assets that live in a "
+                "specific project." + project_note
+            ),
+        )(func)
+
+    return decorator
 
 
 # This is made by Lumen.

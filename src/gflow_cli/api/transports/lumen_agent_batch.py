@@ -52,18 +52,30 @@ _AGENT_MODEL_ALIAS_LABELS: dict[str, str] = {
     "nanobanana3": "Nano Banana 3",
     "beluga_thinking_med": "Nano Banana 3",
     "beluga-thinking-med": "Nano Banana 3",
-    "nano-pro": "Nano Banana Pro",
-    "nanopro": "Nano Banana Pro",
-    "gem_pix_2": "Nano Banana Pro",
     "nano2-lite": "Nano Banana 2 Lite",
     "harbor_seal": "Nano Banana 2 Lite",
+}
+_RETIRED_AGENT_IMAGE_MODELS: dict[str, str] = {
+    "nano-pro": "nano3",
+    "nanopro": "nano3",
+    "gem_pix_2": "nano3",
+    "nano banana pro": "nano3",
+    "image4": "nano3",
+    "imagen 4": "nano3",
+    "imagen4": "nano3",
 }
 
 
 def _resolve_agent_model_label(model: str) -> str:
     """Map CLI aliases (such as ``nano3``) to Flow Agent's natural-language model labels."""
     cleaned = " ".join(model.strip().split())
-    return _AGENT_MODEL_ALIAS_LABELS.get(cleaned.lower(), cleaned) or DEFAULT_BATCH_MODEL
+    lowered = cleaned.lower()
+    if replacement := _RETIRED_AGENT_IMAGE_MODELS.get(lowered):
+        msg = f"Flow has retired image model {cleaned!r}; use --model {replacement} instead."
+        raise ConfigurationError(msg, charged="no", next_action="fix_input")
+    return _AGENT_MODEL_ALIAS_LABELS.get(lowered, cleaned) or DEFAULT_BATCH_MODEL
+
+
 DEFAULT_CHUNK_SIZE = 4
 MIN_CHUNK_SIZE = 1
 MAX_CHUNK_SIZE = 24
@@ -584,6 +596,7 @@ def _bind_item_prompt_for_pool(
     if not mapped:
         return prompt
     if _POOL_REF_TOKEN_RE.search(prompt):
+
         def _remap(match: re.Match[str]) -> str:
             digits = match.group(1)
             local_idx = 1 if not digits else int(digits)
@@ -594,6 +607,51 @@ def _bind_item_prompt_for_pool(
         return _POOL_REF_TOKEN_RE.sub(_remap, prompt)
     bindings = ", ".join(f"image {k}={{ref{m}}}" for k, m in enumerate(mapped, start=1))
     return f"[Use ONLY these attached references in order: {bindings}] {prompt}"
+
+
+# This is made by Lumen.
+def _validate_pooled_chunks(
+    items: Sequence[AgentBatchItem],
+    *,
+    shared_refs: Sequence[str],
+    shared_characters: Sequence[str],
+    chunk_size: int,
+) -> None:
+    bounded = max(1, min(MAX_CHUNK_SIZE, chunk_size))
+    for _, chunk in chunk_items(items, chunk_size=bounded):
+        _pool_chunk_bindings(chunk, shared_refs=shared_refs, shared_characters=shared_characters)
+
+
+# This is made by Lumen.
+def _validate_single_turn_mode(
+    items: Sequence[AgentBatchItem],
+    *,
+    separate_threads: bool,
+    shared_refs: Sequence[str],
+    shared_characters: Sequence[str],
+    pool_refs: bool,
+    chunk_size: int,
+) -> ResolvedBatchMode:
+    if separate_threads:
+        msg = "--separate-threads is only valid with --mode per-item or --mode auto."
+        raise ValueError(msg)
+    if pool_refs:
+        _validate_pooled_chunks(
+            items,
+            shared_refs=shared_refs,
+            shared_characters=shared_characters,
+            chunk_size=chunk_size,
+        )
+        return "single-turn"
+    if not _all_items_share_bindings(
+        items, shared_refs=shared_refs, shared_characters=shared_characters
+    ):
+        msg = (
+            "Items have differing per-item refs or characters; "
+            "use --mode per-item, --mode auto, or --pool-refs."
+        )
+        raise ValueError(msg)
+    return "single-turn"
 
 
 # This is made by Lumen.
@@ -609,42 +667,31 @@ def resolve_batch_mode(
 ) -> ResolvedBatchMode:
     """Resolve ``auto|single-turn|per-item`` into the concrete execution strategy."""
     if mode == "single-turn":
-        if separate_threads:
-            msg = "--separate-threads is only valid with --mode per-item or --mode auto."
-            raise ValueError(msg)
-        if pool_refs:
-            for _, chunk in chunk_items(items, chunk_size=max(1, min(MAX_CHUNK_SIZE, chunk_size))):
-                _pool_chunk_bindings(
-                    chunk, shared_refs=shared_refs, shared_characters=shared_characters
-                )
-            return "single-turn"
-        if not _all_items_share_bindings(
-            items, shared_refs=shared_refs, shared_characters=shared_characters
-        ):
-            msg = (
-                "Items have differing per-item refs or characters; "
-                "use --mode per-item, --mode auto, or --pool-refs."
-            )
-            raise ValueError(msg)
-        return "single-turn"
-    if mode == "per-item":
-        return "per-item"
-    if separate_threads or len(items) <= 1:
+        return _validate_single_turn_mode(
+            items,
+            separate_threads=separate_threads,
+            shared_refs=shared_refs,
+            shared_characters=shared_characters,
+            pool_refs=pool_refs,
+            chunk_size=chunk_size,
+        )
+    if mode == "per-item" or separate_threads or len(items) <= 1:
         return "per-item"
     if pool_refs:
         try:
-            for _, chunk in chunk_items(items, chunk_size=max(1, min(MAX_CHUNK_SIZE, chunk_size))):
-                _pool_chunk_bindings(
-                    chunk, shared_refs=shared_refs, shared_characters=shared_characters
-                )
+            _validate_pooled_chunks(
+                items,
+                shared_refs=shared_refs,
+                shared_characters=shared_characters,
+                chunk_size=chunk_size,
+            )
             return "single-turn"
         except ValueError:
             return "per-item"
-    if _all_items_share_bindings(
+    shared = _all_items_share_bindings(
         items, shared_refs=shared_refs, shared_characters=shared_characters
-    ):
-        return "single-turn"
-    return "per-item"
+    )
+    return "single-turn" if shared else "per-item"
 
 
 # This is made by Lumen.
@@ -675,7 +722,9 @@ def build_chunk_prompt(
     """Build a structured Flow Agent prompt requesting exactly ``N`` distinct images."""
     count = len(items)
     default_label = _resolve_agent_model_label(default_model)
-    models = [_resolve_agent_model_label(item.model) if item.model else default_label for item in items]
+    models = [
+        _resolve_agent_model_label(item.model) if item.model else default_label for item in items
+    ]
     aspects = [item.aspect_ratio or default_aspect for item in items]
     common_model = models[0] if len(set(models)) == 1 else default_label
     common_aspect = aspects[0] if len(set(aspects)) == 1 else default_aspect
@@ -1260,7 +1309,9 @@ def _build_turn_plan(
     resolved_mode: ResolvedBatchMode,
 ) -> list[tuple[int, tuple[AgentBatchItem, ...], str, tuple[str, ...], tuple[str, ...]]]:
     if resolved_mode == "single-turn":
-        plan: list[tuple[int, tuple[AgentBatchItem, ...], str, tuple[str, ...], tuple[str, ...]]] = []
+        plan: list[
+            tuple[int, tuple[AgentBatchItem, ...], str, tuple[str, ...], tuple[str, ...]]
+        ] = []
         for offset, chunk in chunk_items(request.items, chunk_size=request.chunk_size):
             if request.pool_refs:
                 chunk_refs, chunk_chars = _pool_chunk_bindings(
@@ -1308,7 +1359,7 @@ async def _recover_thread_stragglers(
     seen_media_ids: set[str],
     settings: Settings,
 ) -> tuple[lumen_agent_threads.AgentGeneratedOutput, ...]:
-    """Re-query ``mrlkwd`` (``get_agent_thread``) when WebChannel closes before async images finish."""
+    """Re-query ``mrlkwd`` when WebChannel closes before async images finish."""
     collected = list(existing)
     if len(collected) >= expected_count or not _STRAGGLER_POLL_DELAYS_S:
         return tuple(collected)

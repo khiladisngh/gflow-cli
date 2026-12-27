@@ -1676,11 +1676,7 @@ async def test_video_edit_jips6_direct_http_e2e_survives_status4_stub_and_record
                 200,
                 text=_wrb_reply(
                     "jwpduf",
-                    [
-                        _flow_record_wire(
-                            _SEG1_MEDIA, _SEG1_WF, status_cell=[3], size_bytes=None
-                        )
-                    ],
+                    [_flow_record_wire(_SEG1_MEDIA, _SEG1_WF, status_cell=[3], size_bytes=None)],
                 ),
             )
         if rpc_id == "as29s":
