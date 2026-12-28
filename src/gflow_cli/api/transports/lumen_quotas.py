@@ -28,39 +28,25 @@ tokens are never returned on any DTO or serialized payload.
 # This is made by Lumen.
 from __future__ import annotations
 
-import asyncio
-import json
 import re
-import secrets
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from http.cookiejar import CookieJar, DefaultCookiePolicy
-from pathlib import Path
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Literal, cast
-from urllib.parse import urlencode
 
 import httpx
 import structlog
-from playwright.async_api import Error as PlaywrightError
 
 from gflow_cli import cli_models, profile_store
 from gflow_cli.api import flow_wire, model_catalog
 from gflow_cli.api.client import FlowApiClient
 from gflow_cli.api.flow_wire import WireFallbackReason, WireReadUnavailable
-from gflow_cli.api.transports._common import raise_if_known_landing
-from gflow_cli.api.transports._media_trash_wire import (
-    EVAL_FETCH_JS,
-    SCRAPE_WIZ_JS,
-    extract_wiz_token,
-)
-from gflow_cli.api.transports.batchexecute import parse_frames, rpc_errors
-from gflow_cli.auth.cookies import CookieStoreUnreadable, read_cookies_for, require_in_home
+from gflow_cli.api.transports import _lumen_wire
 from gflow_cli.auth.renew import renew_profile
 from gflow_cli.config import Settings, get_settings
 from gflow_cli.errors import (
     AuthExpiredError,
-    FlowApiError,
     NetworkError,
     ProfileEngineDowngradeError,
     ProfileLockedError,
@@ -70,19 +56,17 @@ from gflow_cli.errors import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable, Mapping
+    from collections.abc import Mapping
+    from pathlib import Path
 
     from playwright.async_api import Page
 
-    _RpcCaller = Callable[[str, list[Any]], Awaitable[Any]]
-
 log = structlog.get_logger(__name__)
 
-_ORIGIN = "https://flow.google.com"
-_BATCHEXECUTE = f"{_ORIGIN}/_/AiSandboxAngularFrontend/data/batchexecute"
-_CONNECT_TIMEOUT_S = 5.0
+_ORIGIN = _lumen_wire.ORIGIN
+_BATCHEXECUTE = _lumen_wire.BATCHEXECUTE_URL
+_CONNECT_TIMEOUT_S = _lumen_wire.CONNECT_TIMEOUT_S
 _RPC_TIMEOUT_S = 15.0
-_COOKIE_READ_TIMEOUT_S = 5.0
 _BUILD_RE = re.compile(r"boq_[A-Za-z0-9._-]{1,80}")
 
 CREDITS_RPC = "nzlxg"
@@ -360,20 +344,10 @@ def build_model_statuses_payload() -> list[Any]:
 # ---------------------------------------------------------------------------
 
 
-def _as_list(node: object) -> list[Any] | None:
-    return cast("list[Any]", node) if isinstance(node, list) else None
-
-
-def _as_int(node: object) -> int | None:
-    return node if type(node) is int else None
-
-
-def _as_non_neg_int(node: object) -> int | None:
-    return node if type(node) is int and node >= 0 else None
-
-
-def _as_str(node: object) -> str | None:
-    return node if isinstance(node, str) and node else None
+_as_list = _lumen_wire.as_list
+_as_int = _lumen_wire.as_int
+_as_non_neg_int = _lumen_wire.as_non_neg_int
+_as_str = _lumen_wire.as_str
 
 
 def _slot(items: list[Any], idx: int) -> Any:
@@ -704,95 +678,17 @@ def _build_batchexecute_post(
     fsid: str | None,
     bl: str | None,
 ) -> tuple[str, str]:
-    params: dict[str, str] = {
-        "rpcids": rpcid,
-        "source-path": "/",
-        "hl": "en",
-        "_reqid": str(100_000 + secrets.randbelow(899_999)),
-        "rt": "c",
-    }
-    if bl:
-        params["bl"] = bl
-    if fsid:
-        params["f.sid"] = fsid
-    url = f"{_BATCHEXECUTE}?{urlencode(params)}"
-    inner = json.dumps(payload_obj, separators=(",", ":"))
-    envelope = json.dumps([[[rpcid, inner, None, "generic"]]], separators=(",", ":"))
-    body = urlencode({"f.req": envelope, "at": at})
-    return url, body
-
-
-def _decode_rpc_body(rpcid: str, text: str, *, http_status: int, direct: bool) -> Any:
-    frames = [p for r, p in parse_frames(text) if r == rpcid]
-    if frames:
-        return frames[0]
-    errors = rpc_errors(text)
-    codes = [e.code for e in errors if e.code is not None]
-    if codes:
-        raise FlowApiError(
-            f"{rpcid} rejected by Flow (code={codes[0]})",
-            status=http_status,
-            code=codes[0],
-            route=f"batchexecute:{rpcid}",
-            charged="no",
-        )
-    if direct:
-        raise WireReadUnavailable(WireFallbackReason.UNPARSEABLE)
-    raise WireFormatError(
-        detail=f"batchexecute {rpcid} returned no parseable frame",
-        route=f"batchexecute:{rpcid}",
+    return _lumen_wire.build_batchexecute_post(
+        rpcid, payload_obj, at=at, fsid=fsid, bl=bl, source_path="/"
     )
 
 
-async def _direct_headers(profile_dir: Path, *, settings: Settings) -> dict[str, str]:
-    if not settings.wire_reads:
-        raise WireReadUnavailable(WireFallbackReason.DISABLED)
-    require_in_home(profile_dir)
-    if flow_wire.proxy_configured():
-        raise WireReadUnavailable(WireFallbackReason.PROXY_CONFIGURED)
-    ua = flow_wire.user_agent(profile_dir)
-    if ua is None:
-        raise WireReadUnavailable(WireFallbackReason.NO_CHROME_VERSION)
-    try:
-        cookies = await asyncio.wait_for(
-            asyncio.to_thread(read_cookies_for, profile_dir), _COOKIE_READ_TIMEOUT_S
-        )
-    except (CookieStoreUnreadable, TimeoutError):
-        raise WireReadUnavailable(WireFallbackReason.STORE_UNREADABLE) from None
-    if not cookies:
-        raise WireReadUnavailable(WireFallbackReason.STORE_UNREADABLE)
-    return {
-        "user-agent": ua,
-        "accept-language": "en-US,en;q=0.9",
-        "cookie": "; ".join(f"{name}={value}" for name, value in cookies),
-    }
+_decode_rpc_body = _lumen_wire.decode_rpc_body
+_direct_headers = _lumen_wire.direct_headers
 
 
 def _check_direct_status(status: int, profile_dir: Path, rpcid: str) -> None:
-    if status == 200:
-        return
-    flow_wire.forget_tokens(profile_dir)
-    if status == 429:
-        raise RateLimitError(
-            "HTTP 429 from Flow batchexecute",
-            status=429,
-            route=f"batchexecute:{rpcid}",
-            charged="no",
-        )
-    if status == 503:
-        raise NetworkError(
-            "HTTP 503 from Flow batchexecute",
-            status=503,
-            route=f"batchexecute:{rpcid}",
-            charged="no",
-        )
-    if 300 <= status < 400:
-        raise WireReadUnavailable(WireFallbackReason.REDIRECT)
-    if status == 401:
-        raise WireReadUnavailable(WireFallbackReason.HTTP_401)
-    if status == 400:
-        raise WireReadUnavailable(WireFallbackReason.HTTP_400)
-    raise WireReadUnavailable(WireFallbackReason.HTTP_ERROR)
+    _lumen_wire.check_http_status(status, rpcid, direct=True, profile_dir=profile_dir)
 
 
 async def _direct_rpc(
@@ -859,29 +755,7 @@ async def _fetch_via_wire(
 
 
 async def _page_tokens(page: Page) -> tuple[str, str | None, str | None]:
-    target = f"{_ORIGIN}/"
-    cur = getattr(page, "url", "") or ""
-    if not cur.startswith(_ORIGIN):
-        await page.goto(target, wait_until="domcontentloaded", timeout=45_000)
-        await raise_if_known_landing(page, requested=target, at="lumen.quotas")
-    raw_eval = await page.evaluate(SCRAPE_WIZ_JS)
-    tokens_res: dict[str, str] = (
-        cast("dict[str, str]", raw_eval) if isinstance(raw_eval, dict) else {}
-    )
-    at = str(tokens_res.get("at", "")).strip()
-    fsid = str(tokens_res.get("fsid", "")).strip() or None
-    bl = str(tokens_res.get("bl", "")).strip() or None
-    if not at:
-        try:
-            content = await page.content()
-        except PlaywrightError:
-            content = ""
-        at = extract_wiz_token(content, "SNlM0e") or ""
-        fsid = fsid or extract_wiz_token(content, "FdrFJe")
-        bl = bl or extract_wiz_token(content, "cfb2h")
-    if not at:
-        raise AuthExpiredError("Signed out of Flow: missing 'at' token in page", charged="no")
-    return at, fsid, bl
+    return await _lumen_wire.page_tokens(page, "/", at_label="lumen.quotas")
 
 
 async def _page_rpc(
@@ -893,34 +767,13 @@ async def _page_rpc(
     fsid: str | None,
     bl: str | None,
 ) -> Any:
+    from gflow_cli.api.transports._media_trash_wire import EVAL_FETCH_JS  # noqa: PLC0415
+
     url, body = _build_batchexecute_post(rpcid, payload_obj, at=at, fsid=fsid, bl=bl)
-    res = cast(
-        "dict[str, Any]",
-        await page.evaluate(EVAL_FETCH_JS, {"url": url, "body": body}),
-    )
+    res = cast("dict[str, Any]", await page.evaluate(EVAL_FETCH_JS, {"url": url, "body": body}))
     status = cast("int", res.get("status", 0))
     text = cast("str", res.get("text", ""))
-    if status == 429:
-        raise RateLimitError(
-            "HTTP 429 from Flow batchexecute",
-            status=429,
-            route=f"batchexecute:{rpcid}",
-            charged="no",
-        )
-    if status == 503:
-        raise NetworkError(
-            "HTTP 503 from Flow batchexecute",
-            status=503,
-            route=f"batchexecute:{rpcid}",
-            charged="no",
-        )
-    if status != 200:
-        raise FlowApiError(
-            f"HTTP {status} from Flow batchexecute {rpcid}",
-            status=status,
-            route=f"batchexecute:{rpcid}",
-            charged="no",
-        )
+    _lumen_wire.check_http_status(status, rpcid, text=text, direct=False)
     return _decode_rpc_body(rpcid, text, http_status=status, direct=False)
 
 

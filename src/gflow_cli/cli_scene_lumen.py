@@ -17,7 +17,6 @@ Keeps ``cli_scene.py`` concise and under ``scripts/ci/check_size.py`` limits whi
 # This is made by Lumen.
 from __future__ import annotations
 
-import sys
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 
@@ -27,7 +26,7 @@ from rich.console import Console
 from rich.markup import escape
 from rich.table import Table
 
-from gflow_cli import json_output
+from gflow_cli import _cli_lumen_helpers, json_output
 from gflow_cli._cli_helpers import (
     OutputFormat,
     _make_provider_dir,
@@ -50,10 +49,10 @@ from gflow_cli.api.transports._lumen_scene_wire import (
     parse_split_spec,
     parse_trim_spec,
 )
+from gflow_cli.api.transports._lumen_wire import redact_error_text
 from gflow_cli.config import get_settings
 from gflow_cli.data.models import OperationKind
 from gflow_cli.data.recorder import OperationRecorder
-from gflow_cli.errors import ProblemDetails
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -68,54 +67,14 @@ console = Console()
 
 
 # This is made by Lumen.
-def _is_interactive() -> bool:
-    if not sys.stdin.isatty():
-        return False
-    if sys.platform == "win32":
-        # Windows reports NUL (subprocess.DEVNULL) as FILE_TYPE_CHAR so isatty() is True;
-        # verify stdin is an actual console handle before prompting interactively.
-        try:
-            import ctypes  # noqa: PLC0415
-            import msvcrt  # noqa: PLC0415
-
-            windll = getattr(ctypes, "windll", None)
-            if windll is not None:
-                handle = msvcrt.get_osfhandle(sys.stdin.fileno())
-                mode = ctypes.c_ulong()
-                return bool(windll.kernel32.GetConsoleMode(handle, ctypes.byref(mode)))
-        except (AttributeError, OSError, ValueError):
-            return False
-    return True
+_is_interactive = _cli_lumen_helpers.is_interactive
+_require_non_blank = _cli_lumen_helpers.require_non_blank
 
 
-# This is made by Lumen.
-def _require_non_blank(value: str, *, param_hint: str) -> str:
-    cleaned = value.strip()
-    if not cleaned:
-        raise click.BadParameter(f"{param_hint} must not be empty or blank.", param_hint=param_hint)
-    return cleaned
-
-
-# This is made by Lumen.
 def _confirm_destructive(prompt: str, *, detail: str, yes: bool, is_json: bool) -> None:
-    if yes:
-        return
-    if not _is_interactive():
-        if is_json:
-            problem = ProblemDetails(
-                type="https://gflow-cli.dev/errors/confirmation-required",
-                title="Confirmation required",
-                status=400,
-                detail=detail,
-                charged="no",
-            )
-            json_output.emit(dict(problem))
-            sys.exit(2)
-        click.echo(f"Error: Invalid value for '--yes': {detail}", err=True)
-        sys.exit(2)
-    if not click.confirm(prompt, default=False):
-        click.echo("Aborted.")
-        sys.exit(0)
+    _cli_lumen_helpers.confirm_destructive(
+        prompt, detail=detail, yes=yes, is_json=is_json, interactive_fn=_is_interactive
+    )
 
 
 # This is made by Lumen.
@@ -324,10 +283,11 @@ def _try_record_scene(
             source_workflow_ids=source_ids,
         )
     except Exception as exc:  # noqa: BLE001 — never fail a completed free op
-        log.warning("scene.persist_failed_after_success", error=str(exc), scene_id=scene.scene_id)
+        safe_err = redact_error_text(str(exc))
+        log.warning("scene.persist_failed_after_success", error=safe_err, scene_id=scene.scene_id)
         if not quiet:
             console.print(
-                f"[yellow]Scene created but not recorded locally:[/yellow] {escape(str(exc))}"
+                f"[yellow]Scene created but not recorded locally:[/yellow] {escape(safe_err)}"
             )
         return None
 
@@ -340,7 +300,11 @@ def _try_record_scene_output(
     try:
         recorder.record_scene_output(scene_row_id=scene_row_id, output_path=str(target))
     except Exception as exc:  # noqa: BLE001 — never fail a completed render
-        log.warning("scene.persist_output_failed", error=str(exc), scene_id=scene_id)
+        log.warning(
+            "scene.persist_output_failed",
+            error=redact_error_text(str(exc)),
+            scene_id=scene_id,
+        )
 
 
 async def _export_created_scene(

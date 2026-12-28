@@ -29,9 +29,10 @@ import httpx
 import pytest
 from click.testing import CliRunner
 
-from gflow_cli import cli_agent
+from gflow_cli import _cli_lumen_helpers, cli_agent
+from gflow_cli.api import flow_wire
 from gflow_cli.api.flow_wire import Tokens, WireFallbackReason, WireReadUnavailable
-from gflow_cli.api.transports import lumen_agent_threads
+from gflow_cli.api.transports import _lumen_wire, lumen_agent_threads
 from gflow_cli.cli import main
 from gflow_cli.config import Settings
 from gflow_cli.errors import FlowApiError, NetworkError, RateLimitError, WireFormatError
@@ -509,14 +510,14 @@ def test_parse_rename_and_delete_responses() -> None:
 def _mock_direct_env(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Path:
     profile_dir = tmp_path / "profile_test"
     profile_dir.mkdir(parents=True, exist_ok=True)
-    monkeypatch.setattr(lumen_agent_threads, "require_in_home", lambda _p: None)
-    monkeypatch.setattr(lumen_agent_threads.flow_wire, "proxy_configured", lambda: False)
-    monkeypatch.setattr(lumen_agent_threads.flow_wire, "user_agent", lambda _p: "Chrome/132")
+    monkeypatch.setattr(_lumen_wire, "require_in_home", lambda _p: None)
+    monkeypatch.setattr(flow_wire, "proxy_configured", lambda: False)
+    monkeypatch.setattr(flow_wire, "user_agent", lambda _p: "Chrome/132")
     monkeypatch.setattr(
-        lumen_agent_threads, "read_cookies_for", lambda _p: [("SID", "fake-cookie")]
+        flow_wire, "_read_cookies", AsyncMock(return_value=[("SID", "fake-cookie")])
     )
     monkeypatch.setattr(
-        lumen_agent_threads.flow_wire,
+        flow_wire,
         "shell_tokens",
         AsyncMock(return_value=Tokens(at="fake-at", fsid="12345", bl="boq_test")),
     )
@@ -810,7 +811,7 @@ def test_cli_agent_thread_show_json_id_and_table_cp1252_safe(
 
     # Simulate Windows cp1252 stdout encoding to ensure banana emoji never crashes Rich output
     fake_stdout = types.SimpleNamespace(encoding="cp1252")
-    with patch.object(cli_agent.sys, "stdout", fake_stdout):
+    with patch.object(_cli_lumen_helpers.sys, "stdout", fake_stdout):
         safe = cli_agent._safe_console_text("\N{BANANA} Nano Banana 2.1")
         assert safe == "Nano Banana 2.1"
 
@@ -920,8 +921,8 @@ def test_windows_get_console_mode_noninteractive_guard(monkeypatch: pytest.Monke
     )
     fake_msvcrt = types.SimpleNamespace(get_osfhandle=lambda _fd: 1234)
 
-    monkeypatch.setattr(cli_agent.sys, "stdin", fake_stdin)
-    monkeypatch.setattr(cli_agent.sys, "platform", "win32")
+    monkeypatch.setattr(_cli_lumen_helpers.sys, "stdin", fake_stdin)
+    monkeypatch.setattr(_cli_lumen_helpers.sys, "platform", "win32")
     monkeypatch.setitem(sys.modules, "ctypes", fake_ctypes)
     monkeypatch.setitem(sys.modules, "msvcrt", fake_msvcrt)
 

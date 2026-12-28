@@ -11,25 +11,15 @@ RPC `Kcr7Ub` with field mask `[["project_brief"]]`.
 # This is made by Lumen.
 from __future__ import annotations
 
-import json
-import secrets
 import uuid
-from typing import TYPE_CHECKING, Any, cast
-from urllib.parse import urlencode
+from typing import TYPE_CHECKING, Any
 
 import structlog
-from playwright.async_api import Error as PlaywrightError
 
 from gflow_cli.api._flow_session import JsonObject
 from gflow_cli.api.image import AgentInstruction, ProjectBrief
-from gflow_cli.api.transports._common import raise_if_known_landing
-from gflow_cli.api.transports._media_trash_wire import (
-    EVAL_FETCH_JS,
-    SCRAPE_WIZ_JS,
-    extract_wiz_token,
-)
-from gflow_cli.api.transports.batchexecute import parse_frames, rpc_errors
-from gflow_cli.errors import AuthExpiredError, FlowApiError, WireFormatError
+from gflow_cli.api.transports import _lumen_wire
+from gflow_cli.errors import WireFormatError
 
 if TYPE_CHECKING:
     from playwright.async_api import Page
@@ -43,61 +33,7 @@ BRIEF_PATCH_RPC = "Kcr7Ub"
 _AGENT_INFO_SLOT = 7
 
 
-def _build_batchexecute_post(
-    rpcid: str,
-    payload_json: str,
-    *,
-    at: str,
-    fsid: str | None,
-    bl: str | None,
-    source_path: str,
-) -> tuple[str, str]:
-    params: dict[str, str] = {
-        "rpcids": rpcid,
-        "source-path": source_path,
-        "_reqid": str(10000 + secrets.randbelow(89999)),
-        "rt": "c",
-    }
-    if bl:
-        params["bl"] = bl
-    if fsid:
-        params["f.sid"] = fsid
-    url = f"{_BATCHEXECUTE}?{urlencode(params)}"
-    envelope = json.dumps([[[rpcid, payload_json, None, "generic"]]], separators=(",", ":"))
-    body = urlencode({"f.req": envelope, "at": at})
-    return url, body
-
-
-async def _page_tokens(page: Page, project_id: str) -> tuple[str, str | None, str | None]:
-    target = f"{_ORIGIN}/project/{project_id}"
-    cur = getattr(page, "url", "") or ""
-    if not cur.startswith(_ORIGIN):
-        await page.goto(target, wait_until="domcontentloaded", timeout=45_000)
-        await raise_if_known_landing(page, requested=target, at="migrated.instructions")
-
-    raw_eval = await page.evaluate(SCRAPE_WIZ_JS)
-    tokens_res: dict[str, str] = (
-        cast("dict[str, str]", raw_eval) if isinstance(raw_eval, dict) else {}
-    )
-    at = str(tokens_res.get("at", "")).strip()
-    fsid = str(tokens_res.get("fsid", "")).strip() or None
-    bl = str(tokens_res.get("bl", "")).strip() or None
-
-    if not at:
-        try:
-            content = await page.content()
-        except PlaywrightError as exc:
-            log.info("instructions.page_content_unavailable", error=type(exc).__name__)
-            content = ""
-        at = extract_wiz_token(content, "SNlM0e") or ""
-        if not fsid:
-            fsid = extract_wiz_token(content, "FdrFJe")
-        if not bl:
-            bl = extract_wiz_token(content, "cfb2h")
-
-    if not at:
-        raise AuthExpiredError("Signed out of Flow: missing 'at' token in page", charged="no")
-    return at, fsid, bl
+_build_batchexecute_post = _lumen_wire.build_batchexecute_post
 
 
 async def _eval_rpc(
@@ -107,45 +43,16 @@ async def _eval_rpc(
     rpcid: str,
     payload_obj: list[Any],
 ) -> Any:
-    at, fsid, bl = await _page_tokens(page, project_id)
-    payload_json = json.dumps(payload_obj, separators=(",", ":"))
-    url, body = _build_batchexecute_post(
+    return await _lumen_wire.page_rpc(
+        page,
         rpcid,
-        payload_json,
-        at=at,
-        fsid=fsid,
-        bl=bl,
+        payload_obj,
         source_path=f"/project/{project_id}",
+        at_label="migrated.instructions",
     )
-    res = cast(
-        "dict[str, Any]",
-        await page.evaluate(EVAL_FETCH_JS, {"url": url, "body": body}),
-    )
-    status = cast("int", res.get("status", 0))
-    text = cast("str", res.get("text", ""))
-    if status != 200:
-        raise FlowApiError(
-            f"HTTP {status} from Flow batchexecute {rpcid}",
-            status=status,
-            route=f"batchexecute:{rpcid}",
-            charged="no",
-        )
-    frames = [p for r, p in parse_frames(text) if r == rpcid]
-    if not frames:
-        errors = rpc_errors(text)
-        code = errors[0].code if errors and errors[0].code is not None else None
-        raise FlowApiError(
-            f"{rpcid} rejected by Flow (code={code})",
-            status=status,
-            code=code,
-            route=f"batchexecute:{rpcid}",
-            charged="no",
-        )
-    return frames[0]
 
 
-def _as_list(node: object) -> list[Any] | None:
-    return cast("list[Any]", node) if isinstance(node, list) else None
+_as_list = _lumen_wire.as_list
 
 
 def parse_agent_info_slot(slot: object) -> ProjectBrief:

@@ -13,14 +13,12 @@ Note: ``flow.google.com`` creates Agent threads lazily on the first chat turn
 # This is made by Lumen.
 from __future__ import annotations
 
-import sys
-
 import click
 from rich.console import Console
 from rich.markup import escape
 from rich.table import Table
 
-from gflow_cli import json_output
+from gflow_cli import _cli_lumen_helpers, json_output
 from gflow_cli._cli_helpers import (
     OutputFormat,
     _make_provider_dir,
@@ -31,52 +29,16 @@ from gflow_cli._cli_helpers import (
     spends_credits,
 )
 from gflow_cli.api.transports import lumen_agent_threads
-from gflow_cli.errors import ProblemDetails
 
 console = Console()
 
 
 # This is made by Lumen.
-def _is_interactive() -> bool:
-    if not sys.stdin.isatty():
-        return False
-    if sys.platform == "win32":
-        # Windows reports NUL (subprocess.DEVNULL) as FILE_TYPE_CHAR so isatty() is True;
-        # verify stdin is an actual console handle before prompting interactively.
-        try:
-            import ctypes  # noqa: PLC0415
-            import msvcrt  # noqa: PLC0415
-
-            windll = getattr(ctypes, "windll", None)
-            if windll is not None:
-                handle = msvcrt.get_osfhandle(sys.stdin.fileno())
-                mode = ctypes.c_ulong()
-                return bool(windll.kernel32.GetConsoleMode(handle, ctypes.byref(mode)))
-        except (AttributeError, OSError, ValueError):
-            return False
-    return True
+_is_interactive = _cli_lumen_helpers.is_interactive
+_require_non_blank = _cli_lumen_helpers.require_non_blank
+_safe_console_text = _cli_lumen_helpers.safe_console_text
 
 
-# This is made by Lumen.
-def _require_non_blank(value: str, *, param_hint: str) -> str:
-    cleaned = value.strip()
-    if not cleaned:
-        raise click.BadParameter(f"{param_hint} must not be empty or blank.", param_hint=param_hint)
-    return cleaned
-
-
-# This is made by Lumen.
-def _safe_console_text(text: str) -> str:
-    """Keep Rich console output safe on legacy Windows codecs such as cp1252."""
-    encoding = getattr(sys.stdout, "encoding", None) or "utf-8"
-    try:
-        text.encode(encoding)
-        return text
-    except (UnicodeEncodeError, LookupError):
-        return text.encode("ascii", errors="ignore").decode("ascii").strip()
-
-
-# This is made by Lumen.
 def _truncate(text: str, max_len: int = 90) -> str:
     single = " ".join(text.split())
     if len(single) <= max_len:
@@ -84,26 +46,10 @@ def _truncate(text: str, max_len: int = 90) -> str:
     return single[: max_len - 3] + "..."
 
 
-# This is made by Lumen.
 def _confirm_destructive(prompt: str, *, detail: str, yes: bool, is_json: bool) -> None:
-    if yes:
-        return
-    if not _is_interactive():
-        if is_json:
-            problem = ProblemDetails(
-                type="https://gflow-cli.dev/errors/confirmation-required",
-                title="Confirmation required",
-                status=400,
-                detail=detail,
-                charged="no",
-            )
-            json_output.emit(dict(problem))
-            sys.exit(2)
-        click.echo(f"Error: Invalid value for '--yes': {detail}", err=True)
-        sys.exit(2)
-    if not click.confirm(prompt, default=False):
-        click.echo("Aborted.")
-        sys.exit(0)
+    _cli_lumen_helpers.confirm_destructive(
+        prompt, detail=detail, yes=yes, is_json=is_json, interactive_fn=_is_interactive
+    )
 
 
 # This is made by Lumen.

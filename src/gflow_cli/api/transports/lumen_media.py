@@ -28,37 +28,20 @@ Playwright ``Page`` executing ``fetch`` / ``page.request.get`` in browser contex
 # This is made by Lumen.
 from __future__ import annotations
 
-import asyncio
-import json
-import secrets
 from dataclasses import dataclass
-from datetime import UTC, datetime
 from http.cookiejar import CookieJar, DefaultCookiePolicy
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, TypeVar, cast
-from urllib.parse import urlencode, urlsplit
+from typing import TYPE_CHECKING, Any
+from urllib.parse import urlsplit
 
 import httpx
 import structlog
-from playwright.async_api import Error as PlaywrightError
 
-from gflow_cli.api import flow_wire
 from gflow_cli.api.client import FlowApiClient
-from gflow_cli.api.flow_wire import WireFallbackReason, WireReadUnavailable
-from gflow_cli.api.transports._common import raise_if_known_landing
-from gflow_cli.api.transports._media_trash_wire import (
-    EVAL_FETCH_JS,
-    SCRAPE_WIZ_JS,
-    extract_wiz_token,
-)
-from gflow_cli.api.transports._ui_common import (
-    _is_allowed_download_host,  # pyright: ignore[reportPrivateUsage]
-)
-from gflow_cli.api.transports.batchexecute import parse_frames, rpc_errors
-from gflow_cli.auth.cookies import CookieStoreUnreadable, read_cookies_for, require_in_home
+from gflow_cli.api.flow_wire import WireReadUnavailable
+from gflow_cli.api.transports import _lumen_wire
 from gflow_cli.config import Settings, get_settings
 from gflow_cli.errors import (
-    AuthExpiredError,
     FlowApiError,
     MediaDownloadError,
     NetworkError,
@@ -76,13 +59,12 @@ if TYPE_CHECKING:
 
 log = structlog.get_logger(__name__)
 
-_ORIGIN = "https://flow.google.com"
-_BATCHEXECUTE = f"{_ORIGIN}/_/AiSandboxAngularFrontend/data/batchexecute"
-_CONNECT_TIMEOUT_S = 5.0
-_RPC_TIMEOUT_S = 30.0
+_ORIGIN = _lumen_wire.ORIGIN
+_BATCHEXECUTE = _lumen_wire.BATCHEXECUTE_URL
+_CONNECT_TIMEOUT_S = _lumen_wire.CONNECT_TIMEOUT_S
+_RPC_TIMEOUT_S = _lumen_wire.RPC_TIMEOUT_S
 _DOWNLOAD_TIMEOUT_S = 120.0
-_COOKIE_READ_TIMEOUT_S = 5.0
-_GRPC_NOT_FOUND = 5
+_GRPC_NOT_FOUND = _lumen_wire.GRPC_NOT_FOUND
 _PROMPT_EXCERPT_CHARS = 240
 _DELETE_BATCH_SIZE = 100
 
@@ -333,36 +315,11 @@ def build_delete_workflows_payload(project_id: str, workflow_ids: list[str]) -> 
 # ---------------------------------------------------------------------------
 
 
-def _as_list(node: object) -> list[Any] | None:
-    return cast("list[Any]", node) if isinstance(node, list) else None
-
-
-def _as_str(node: object) -> str | None:
-    return node if isinstance(node, str) and node else None
-
-
-def _as_int(node: object) -> int | None:
-    return node if isinstance(node, int) and not isinstance(node, bool) else None
-
-
-def _at(node: object, *path: int) -> Any:
-    current: Any = node
-    for idx in path:
-        items = _as_list(current)
-        if items is None or idx >= len(items):
-            return None
-        current = items[idx]
-    return current
-
-
-def _parse_proto_timestamp(node: object) -> str | None:
-    parts = _as_list(node)
-    if not parts:
-        return None
-    secs = parts[0]
-    if isinstance(secs, bool) or not isinstance(secs, int | float):
-        return None
-    return datetime.fromtimestamp(int(secs), tz=UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+_as_list = _lumen_wire.as_list
+_as_str = _lumen_wire.as_str
+_as_int = _lumen_wire.as_int
+_at = _lumen_wire.at
+_parse_proto_timestamp = _lumen_wire.parse_proto_timestamp
 
 
 def _excerpt(raw: str | None) -> str | None:
@@ -577,14 +534,18 @@ def filter_remote_media(
 
 def _direct_download_url(node: list[Any], media_type: str) -> str | None:
     if media_type == "video":
-        # This is made by Lumen.
-        candidates = (_at(node, 7, 0, 8), _at(node, 7, 4, 2), _at(node, 7, 5, 1, 0))
-    else:
-        candidates = (_at(node, 6, 0, 13), _at(node, 6, 1, 3), _at(node, 5, 10))
+        # Prefer upscaled video URL (7,4,2) when present over base 720p (7,0,8).
+        candidates = (_at(node, 7, 4, 2), _at(node, 7, 0, 8), _at(node, 7, 5, 1, 0))
+        for candidate in candidates:
+            url = _as_str(candidate)
+            if url and url.startswith("https://") and not urlsplit(url).path.startswith("/asb/"):
+                return url
+        return None
+    candidates = (_at(node, 6, 0, 13), _at(node, 6, 1, 3), _at(node, 5, 10))
     for candidate in candidates:
         url = _as_str(candidate)
-        if url and url.startswith("https://") and not urlsplit(url).path.startswith("/asb/"):
-            return url
+        if url and url.startswith("https://"):
+            return _lumen_wire.upgrade_fife_image_url(url)
     return None
 
 
@@ -683,19 +644,42 @@ def parse_delete_workflows_response(payload: object) -> bool:
 # ---------------------------------------------------------------------------
 
 
+def _detect_video_ext_and_mime(
+    body: bytes, *, content_type: str | None, fallback_mime: str | None
+) -> tuple[str, str]:
+    from gflow_cli.api.transports.lumen_video_upload import is_supported_video_header  # noqa: PLC0415
+
+    header = body[:16]
+    if is_supported_video_header(header):
+        if header[:4] == b"RIFF" and header[8:12] == b"AVI ":
+            return ".avi", "video/x-msvideo"
+        if header[:4] == b"\x1a\x45\xdf\xa3":
+            ct_base = (content_type or fallback_mime or "").split(";", 1)[0].strip().lower()
+            if ct_base == "video/x-matroska":
+                return ".mkv", "video/x-matroska"
+            return ".webm", "video/webm"
+        ct_base = (content_type or fallback_mime or "").split(";", 1)[0].strip().lower()
+        if ct_base == "video/quicktime":
+            return ".mov", "video/quicktime"
+        if ct_base == "video/x-m4v":
+            return ".m4v", "video/x-m4v"
+        return ".mp4", "video/mp4"
+    raise WireFormatError(
+        detail=(
+            f"Downloaded video bytes lack MP4 ftyp or supported container signature "
+            f"(got {body[:8].hex()}, {len(body)} B)"
+        ),
+        route="flow-content.google",
+    )
+
+
 def _detect_media_extension(
     body: bytes, *, media_type: str, content_type: str | None, fallback_mime: str | None
 ) -> tuple[str, str]:
     if media_type == "video":
-        if len(body) < 8 or body[4:8] != b"ftyp":
-            raise WireFormatError(
-                detail=(
-                    f"Downloaded video bytes lack MP4 ftyp signature "
-                    f"(got {body[:8].hex()}, {len(body)} B)"
-                ),
-                route="flow-content.google",
-            )
-        return ".mp4", "video/mp4"
+        return _detect_video_ext_and_mime(
+            body, content_type=content_type, fallback_mime=fallback_mime
+        )
     magic_ext = extension_from_magic(body[:12])
     if magic_ext is not None:
         return magic_ext, _EXT_TO_MIME.get(magic_ext, "application/octet-stream")
@@ -759,203 +743,16 @@ def resolve_download_path(out: Path | None, *, media_id: str, ext: str, output_d
 # ---------------------------------------------------------------------------
 
 
-def _build_batchexecute_post(
-    rpcid: str,
-    payload_obj: list[Any],
-    *,
-    at: str,
-    fsid: str | None,
-    bl: str | None,
-    source_path: str,
-) -> tuple[str, str]:
-    params: dict[str, str] = {
-        "rpcids": rpcid,
-        "source-path": source_path,
-        "hl": "en",
-        "_reqid": str(100_000 + secrets.randbelow(899_999)),
-        "rt": "c",
-    }
-    if bl:
-        params["bl"] = bl
-    if fsid:
-        params["f.sid"] = fsid
-    url = f"{_BATCHEXECUTE}?{urlencode(params)}"
-    inner = json.dumps(payload_obj, separators=(",", ":"))
-    envelope = json.dumps([[[rpcid, inner, None, "generic"]]], separators=(",", ":"))
-    body = urlencode({"f.req": envelope, "at": at})
-    return url, body
+_build_batchexecute_post = _lumen_wire.build_batchexecute_post
+_direct_headers = _lumen_wire.direct_headers
+_decode_rpc_body = _lumen_wire.decode_rpc_body
+_direct_rpc = _lumen_wire.direct_rpc
 
 
-def _rpc_rejection_error(
-    rpcid: str,
-    code: int | None,
-    *,
-    http_status: int,
-    target_label: str | None = None,
-) -> FlowApiError:
-    if code == _GRPC_NOT_FOUND:
-        label = target_label or "Resource"
-        return FlowApiError(
-            f"{label} not found on flow.google.com (rpc={rpcid}, code={code})",
-            status=404,
-            code=code,
-            route=f"batchexecute:{rpcid}",
-            charged="no",
-        )
-    return FlowApiError(
-        f"{rpcid} rejected by Flow (code={code})",
-        status=http_status,
-        code=code,
-        route=f"batchexecute:{rpcid}",
-        charged="no",
-    )
-
-
-def _decode_rpc_body(
-    rpcid: str,
-    text: str,
-    *,
-    http_status: int,
-    target_label: str | None = None,
-    direct: bool = False,
-) -> Any:
-    frames = [p for r, p in parse_frames(text) if r == rpcid]
-    if frames:
-        return frames[0]
-    errors = rpc_errors(text)
-    codes = [e.code for e in errors if e.code is not None]
-    if codes:
-        raise _rpc_rejection_error(
-            rpcid, codes[0], http_status=http_status, target_label=target_label
-        )
-    if direct:
-        raise WireReadUnavailable(WireFallbackReason.UNPARSEABLE)
-    raise _rpc_rejection_error(rpcid, None, http_status=http_status, target_label=target_label)
-
-
-async def _direct_headers(
-    profile_dir: Path,
-    *,
-    settings: Settings | None = None,
-) -> dict[str, str]:
-    resolved = settings or get_settings()
-    if not resolved.wire_reads:
-        raise WireReadUnavailable(WireFallbackReason.DISABLED)
-    require_in_home(profile_dir)
-    if flow_wire.proxy_configured():
-        raise WireReadUnavailable(WireFallbackReason.PROXY_CONFIGURED)
-    ua = flow_wire.user_agent(profile_dir)
-    if ua is None:
-        raise WireReadUnavailable(WireFallbackReason.NO_CHROME_VERSION)
-    try:
-        cookies = await asyncio.wait_for(
-            asyncio.to_thread(read_cookies_for, profile_dir), _COOKIE_READ_TIMEOUT_S
-        )
-    except (CookieStoreUnreadable, TimeoutError):
-        raise WireReadUnavailable(WireFallbackReason.STORE_UNREADABLE) from None
-    if not cookies:
-        raise WireReadUnavailable(WireFallbackReason.STORE_UNREADABLE)
-    return {
-        "user-agent": ua,
-        "accept-language": "en-US,en;q=0.9",
-        "cookie": "; ".join(f"{name}={value}" for name, value in cookies),
-    }
-
-
-def _check_direct_status(status: int, profile_dir: Path, rpcid: str) -> None:
-    if status == 200:
-        return
-    flow_wire.forget_tokens(profile_dir)
-    if status == 429:
-        raise RateLimitError(
-            "HTTP 429 from Flow batchexecute",
-            status=429,
-            route=f"batchexecute:{rpcid}",
-            charged="no",
-        )
-    if status == 503:
-        raise NetworkError(
-            "HTTP 503 from Flow batchexecute",
-            status=503,
-            route=f"batchexecute:{rpcid}",
-            charged="no",
-        )
-    if 300 <= status < 400:
-        raise WireReadUnavailable(WireFallbackReason.REDIRECT)
-    if status == 401:
-        raise WireReadUnavailable(WireFallbackReason.HTTP_401)
-    if status == 400:
-        raise WireReadUnavailable(WireFallbackReason.HTTP_400)
-    raise WireReadUnavailable(WireFallbackReason.HTTP_ERROR)
-
-
-async def _direct_rpc(
-    client: httpx.AsyncClient,
-    profile_dir: Path,
-    headers: dict[str, str],
-    rpcid: str,
-    payload_obj: list[Any],
-    *,
-    source_path: str,
-    target_label: str | None = None,
-) -> Any:
-    try:
-        tokens = await flow_wire.shell_tokens(client, profile_dir, headers)
-        url, body = _build_batchexecute_post(
-            rpcid,
-            payload_obj,
-            at=tokens.at,
-            fsid=tokens.fsid,
-            bl=tokens.bl,
-            source_path=source_path,
-        )
-        post_headers = {
-            **headers,
-            "content-type": "application/x-www-form-urlencoded;charset=UTF-8",
-            "x-same-domain": "1",
-            "origin": _ORIGIN,
-            "referer": f"{_ORIGIN}{source_path}",
-            "sec-fetch-site": "same-origin",
-            "sec-fetch-mode": "cors",
-            "sec-fetch-dest": "empty",
-        }
-        resp = await client.post(url, content=body, headers=post_headers)
-    except (TimeoutError, httpx.TransportError):
-        raise WireReadUnavailable(WireFallbackReason.NETWORK) from None
-    _check_direct_status(resp.status_code, profile_dir, rpcid)
-    try:
-        return _decode_rpc_body(
-            rpcid, resp.text, http_status=resp.status_code, target_label=target_label, direct=True
-        )
-    except WireReadUnavailable:
-        flow_wire.forget_tokens(profile_dir)
-        raise
-
-
-async def _page_tokens(page: Page, source_path: str) -> tuple[str, str | None, str | None]:
-    target = f"{_ORIGIN}{source_path}"
-    cur = getattr(page, "url", "") or ""
-    if not cur.startswith(_ORIGIN):
-        await page.goto(target, wait_until="domcontentloaded", timeout=45_000)
-        await raise_if_known_landing(page, requested=target, at="lumen.media")
-    raw_eval = await page.evaluate(SCRAPE_WIZ_JS)
-    tokens_res: dict[str, str] = (
-        cast("dict[str, str]", raw_eval) if isinstance(raw_eval, dict) else {}
-    )
-    at = str(tokens_res.get("at", "")).strip()
-    fsid = str(tokens_res.get("fsid", "")).strip() or None
-    bl = str(tokens_res.get("bl", "")).strip() or None
-    if not at:
-        try:
-            content = await page.content()
-        except PlaywrightError:
-            content = ""
-        at = extract_wiz_token(content, "SNlM0e") or ""
-        fsid = fsid or extract_wiz_token(content, "FdrFJe")
-        bl = bl or extract_wiz_token(content, "cfb2h")
-    if not at:
-        raise AuthExpiredError("Signed out of Flow: missing 'at' token in page", charged="no")
-    return at, fsid, bl
+async def _page_tokens(  # pyright: ignore[reportUnusedFunction]
+    page: Page, source_path: str
+) -> tuple[str, str | None, str | None]:
+    return await _lumen_wire.page_tokens(page, source_path, at_label="lumen.media")
 
 
 async def _page_rpc(
@@ -966,58 +763,36 @@ async def _page_rpc(
     source_path: str,
     target_label: str | None = None,
 ) -> Any:
-    at, fsid, bl = await _page_tokens(page, source_path)
-    url, body = _build_batchexecute_post(
-        rpcid, payload_obj, at=at, fsid=fsid, bl=bl, source_path=source_path
+    return await _lumen_wire.page_rpc(
+        page,
+        rpcid,
+        payload_obj,
+        source_path=source_path,
+        target_label=target_label,
+        at_label="lumen.media",
     )
-    res = cast(
-        "dict[str, Any]",
-        await page.evaluate(EVAL_FETCH_JS, {"url": url, "body": body}),
-    )
-    status = cast("int", res.get("status", 0))
-    text = cast("str", res.get("text", ""))
-    if status != 200:
-        raise FlowApiError(
-            f"HTTP {status} from Flow batchexecute {rpcid}",
-            status=status,
-            route=f"batchexecute:{rpcid}",
-            charged="no",
-        )
-    return _decode_rpc_body(
-        rpcid, text, http_status=status, target_label=target_label, direct=False
-    )
-
-
-_T = TypeVar("_T")
 
 
 async def _run_with_fallback(
     profile_dir: Path,
     *,
     settings: Settings | None,
-    direct_fn: Callable[[httpx.AsyncClient, dict[str, str]], Awaitable[_T]],
-    page_fn: Callable[[Page], Awaitable[_T]],
+    direct_fn: Callable[[httpx.AsyncClient, dict[str, str]], Awaitable[Any]],
+    page_fn: Callable[[Page], Awaitable[Any]],
     op_name: str,
     timeout_s: float = _RPC_TIMEOUT_S,
-) -> _T:
-    try:
-        headers = await _direct_headers(profile_dir, settings=settings)
-        async with httpx.AsyncClient(
-            follow_redirects=False,
-            trust_env=False,
-            timeout=httpx.Timeout(timeout_s, connect=_CONNECT_TIMEOUT_S),
-            cookies=CookieJar(policy=DefaultCookiePolicy(allowed_domains=[])),
-        ) as http_client:
-            return await direct_fn(http_client, headers)
-    except WireReadUnavailable as exc:
-        log.info("lumen.media.wire_fallback", op=op_name, reason=exc.reason.value)
-
-    async with FlowApiClient(profile_dir=profile_dir, settings=settings) as client:
-        page = await client._checkout_page()  # noqa: SLF001  # pyright: ignore[reportPrivateUsage]
-        try:
-            return await page_fn(page)
-        finally:
-            client._checkin_page(page)  # noqa: SLF001  # pyright: ignore[reportPrivateUsage]
+) -> Any:
+    return await _lumen_wire.run_with_fallback(
+        profile_dir,
+        settings=settings,
+        direct_fn=direct_fn,
+        page_fn=page_fn,
+        op_name=op_name,
+        headers_fn=lambda p: _direct_headers(p, settings=settings),
+        client_cls=FlowApiClient,
+        log_event="lumen.media.wire_fallback",
+        timeout_s=timeout_s,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -1116,17 +891,6 @@ async def _resolve_download_target_via_rpc(
     return parse_get_media_response(raw)
 
 
-def _assert_allowed_download_url(target: MediaDownloadTarget) -> None:
-    if not _is_allowed_download_host(target.download_url):
-        raise WireFormatError(
-            detail=(
-                "Refusing to download media from disallowed host "
-                f"{urlsplit(target.download_url).hostname!r}"
-            ),
-            route="flow-content.google",
-        )
-
-
 def _write_verified_media(
     body: bytes,
     *,
@@ -1155,44 +919,26 @@ def _write_verified_media(
 async def _fetch_signed_direct(
     client: httpx.AsyncClient, headers: dict[str, str], target: MediaDownloadTarget
 ) -> tuple[bytes, str | None]:
-    _assert_allowed_download_url(target)
-    try:
-        resp = await client.get(
-            target.download_url,
-            headers={"user-agent": headers["user-agent"]},
-            follow_redirects=False,
-        )
-    except (TimeoutError, httpx.TransportError) as exc:
-        raise MediaDownloadError(
-            media_id=target.media_id,
-            detail=f"Network error downloading media {target.media_id}: {type(exc).__name__}",
-            route="flow-content.google",
-            charged="no",
-        ) from exc
-    if resp.status_code != 200:
-        raise MediaDownloadError(
-            media_id=target.media_id,
-            detail=f"Signed media URL returned HTTP {resp.status_code} for {target.media_id}",
-            status=resp.status_code,
-            route="flow-content.google",
-            charged="no",
-        )
-    return resp.content, resp.headers.get("content-type")
+    return await _lumen_wire.fetch_signed_direct(
+        client,
+        target.download_url,
+        user_agent=headers["user-agent"],
+        media_id=target.media_id,
+        route="flow-content.google",
+        item=target.media_type,
+        charged="no",
+    )
 
 
 async def _fetch_signed_page(page: Page, target: MediaDownloadTarget) -> tuple[bytes, str | None]:
-    _assert_allowed_download_url(target)
-    resp = await page.request.get(target.download_url, max_redirects=0)
-    if resp.status != 200:
-        raise MediaDownloadError(
-            media_id=target.media_id,
-            detail=f"Signed media URL returned HTTP {resp.status} for {target.media_id}",
-            status=resp.status,
-            route="flow-content.google",
-            charged="no",
-        )
-    content_type = resp.headers.get("content-type")
-    return await resp.body(), content_type
+    return await _lumen_wire.fetch_signed_page(
+        page,
+        target.download_url,
+        media_id=target.media_id,
+        route="flow-content.google",
+        item=target.media_type,
+        charged="no",
+    )
 
 
 # ---------------------------------------------------------------------------

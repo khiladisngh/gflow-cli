@@ -31,6 +31,7 @@ import pytest
 from click.testing import CliRunner
 
 from gflow_cli import cli_character_lumen, cli_instructions
+from gflow_cli.api import flow_wire
 from gflow_cli.api.character import Character
 from gflow_cli.api.dto import AssetInfo
 from gflow_cli.api.flow_wire import Tokens, WireFallbackReason, WireReadUnavailable
@@ -847,7 +848,7 @@ class TestEditRemoteCharacterOrchestration:
         mock_http = AsyncMock(spec=httpx.AsyncClient)
 
         with patch.object(
-            lumen_characters.flow_wire,
+            flow_wire,
             "shell_tokens",
             new=AsyncMock(return_value=Tokens(at="at-tok", fsid="1", bl="boq_1")),
         ):

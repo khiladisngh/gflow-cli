@@ -17,7 +17,7 @@ from rich.style import Style
 from rich.table import Table
 from rich.text import Text
 
-from gflow_cli import json_output
+from gflow_cli import _cli_lumen_helpers, json_output
 from gflow_cli._cli_helpers import (
     _direct_transport,  # pyright: ignore[reportPrivateUsage]
     _make_provider_dir,
@@ -68,8 +68,7 @@ def project() -> None:
 
 
 # This is made by Lumen.
-def _is_interactive() -> bool:
-    return sys.stdin.isatty()
+_is_interactive = _cli_lumen_helpers.is_interactive
 
 
 # This is made by Lumen.

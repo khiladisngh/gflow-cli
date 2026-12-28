@@ -30,11 +30,17 @@ import pytest
 from click.testing import CliRunner
 
 from gflow_cli import cli_collection
+from gflow_cli.api import flow_wire
 from gflow_cli.api.flow_wire import Tokens, WireFallbackReason, WireReadUnavailable
 from gflow_cli.api.transports import lumen_collections
 from gflow_cli.cli import main
 from gflow_cli.config import Settings
-from gflow_cli.errors import FlowApiError, NetworkError, RateLimitError, WireFormatError
+from gflow_cli.errors import (
+    FlowApiError,
+    RateLimitError,
+    RpcResponseUnavailableError,
+    WireFormatError,
+)
 
 _PID = "11111111-1111-4111-8111-111111111111"
 _OTHER_PID = "99999999-9999-4999-8999-999999999999"
@@ -503,7 +509,7 @@ async def test_direct_http_list_and_show_no_signed_url_leak(tmp_path: Path) -> N
             AsyncMock(return_value={"cookie": "a=b", "user-agent": "UA"}),
         ),
         patch.object(
-            lumen_collections.flow_wire,
+            flow_wire,
             "shell_tokens",
             AsyncMock(return_value=Tokens(at="tok", fsid="123", bl="boq")),
         ),
@@ -554,7 +560,7 @@ async def test_create_collection_empty_and_with_items_and_as29s_fallback(tmp_pat
             AsyncMock(return_value={"cookie": "a=b", "user-agent": "UA"}),
         ),
         patch.object(
-            lumen_collections.flow_wire,
+            flow_wire,
             "shell_tokens",
             AsyncMock(return_value=Tokens(at="tok", fsid="123", bl="boq")),
         ),
@@ -615,7 +621,7 @@ async def test_create_collection_empty_and_with_items_and_as29s_fallback(tmp_pat
             AsyncMock(return_value={"cookie": "a=b", "user-agent": "UA"}),
         ),
         patch.object(
-            lumen_collections.flow_wire,
+            flow_wire,
             "shell_tokens",
             AsyncMock(return_value=Tokens(at="tok", fsid="123", bl="boq")),
         ),
@@ -648,7 +654,7 @@ async def test_create_collection_invalid_item_aborts_before_creating(tmp_path: P
             AsyncMock(return_value={"cookie": "a=b", "user-agent": "UA"}),
         ),
         patch.object(
-            lumen_collections.flow_wire,
+            flow_wire,
             "shell_tokens",
             AsyncMock(return_value=Tokens(at="tok", fsid="123", bl="boq")),
         ),
@@ -717,7 +723,7 @@ async def test_rename_add_and_remove_items_wire_flows(tmp_path: Path) -> None:
             AsyncMock(return_value={"cookie": "a=b", "user-agent": "UA"}),
         ),
         patch.object(
-            lumen_collections.flow_wire,
+            flow_wire,
             "shell_tokens",
             AsyncMock(return_value=Tokens(at="tok", fsid="123", bl="boq")),
         ),
@@ -788,7 +794,7 @@ async def test_delete_collection_ungroups_safely_by_default_and_handles_nested(
             AsyncMock(return_value={"cookie": "a=b", "user-agent": "UA"}),
         ),
         patch.object(
-            lumen_collections.flow_wire,
+            flow_wire,
             "shell_tokens",
             AsyncMock(return_value=Tokens(at="tok", fsid="123", bl="boq")),
         ),
@@ -827,7 +833,7 @@ async def test_delete_collection_ungroups_safely_by_default_and_handles_nested(
             AsyncMock(return_value={"cookie": "a=b", "user-agent": "UA"}),
         ),
         patch.object(
-            lumen_collections.flow_wire,
+            flow_wire,
             "shell_tokens",
             AsyncMock(return_value=Tokens(at="tok", fsid="123", bl="boq")),
         ),
@@ -854,7 +860,7 @@ async def test_delete_collection_ungroups_safely_by_default_and_handles_nested(
             AsyncMock(return_value={"cookie": "a=b", "user-agent": "UA"}),
         ),
         patch.object(
-            lumen_collections.flow_wire,
+            flow_wire,
             "shell_tokens",
             AsyncMock(return_value=Tokens(at="tok", fsid="123", bl="boq")),
         ),
@@ -886,7 +892,7 @@ async def test_delete_collection_with_delete_items_cascades_without_ungrouping(
             AsyncMock(return_value={"cookie": "a=b", "user-agent": "UA"}),
         ),
         patch.object(
-            lumen_collections.flow_wire,
+            flow_wire,
             "shell_tokens",
             AsyncMock(return_value=Tokens(at="tok", fsid="123", bl="boq")),
         ),
@@ -933,7 +939,7 @@ async def test_playwright_fallback_and_rate_limit_errors(tmp_path: Path) -> None
         cols = await lumen_collections.list_remote_collections(tmp_path, _PID)
         assert len(cols) == 3
 
-    # Direct HTTP 429 and 503 surface RateLimitError / NetworkError without falling back
+    # Direct HTTP 429 surfaces RateLimitError; write RPC 503 raises RpcResponseUnavailableError
     with (
         patch.object(lumen_collections.flow_wire, "forget_tokens"),
         pytest.raises(RateLimitError),
@@ -941,9 +947,11 @@ async def test_playwright_fallback_and_rate_limit_errors(tmp_path: Path) -> None
         lumen_collections._check_direct_status(429, tmp_path, "Uxbujd")
     with (
         patch.object(lumen_collections.flow_wire, "forget_tokens"),
-        pytest.raises(NetworkError),
+        pytest.raises(RpcResponseUnavailableError) as caught_503,
     ):
         lumen_collections._check_direct_status(503, tmp_path, "Uxbujd")
+    assert caught_503.value.charged == "no"
+    assert caught_503.value.next_action == "reconcile"
 
 
 # This is made by Lumen.
@@ -965,7 +973,7 @@ async def test_cross_project_item_rejected_on_as29s_fallback(tmp_path: Path) -> 
             AsyncMock(return_value={"cookie": "a=b", "user-agent": "UA"}),
         ),
         patch.object(
-            lumen_collections.flow_wire,
+            flow_wire,
             "shell_tokens",
             AsyncMock(return_value=Tokens(at="tok", fsid="123", bl="boq")),
         ),
