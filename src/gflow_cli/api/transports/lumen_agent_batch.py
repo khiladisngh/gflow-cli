@@ -15,6 +15,7 @@ Zero signed CDN URLs, cookies, or tokens are exposed in any public DTO, JSON out
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
 import re
 import tomllib
@@ -22,7 +23,9 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, cast
 
+from gflow_cli.api.client import FlowApiClient
 from gflow_cli.api.transports import (
+    _lumen_wire,
     lumen_agent_chat,
     lumen_agent_threads,
     lumen_collections,
@@ -80,9 +83,9 @@ DEFAULT_CHUNK_SIZE = 4
 MIN_CHUNK_SIZE = 1
 MAX_CHUNK_SIZE = 24
 MAX_TURN_REFS = 14
-_STRAGGLER_POLL_DELAYS_S: tuple[float, ...] = (12.0, 20.0)
+_STRAGGLER_POLL_DELAYS_S: tuple[float, ...] = (4.0, 8.0, 12.0, 16.0)
 _MAX_STEM_LEN = 120
-_POOL_REF_TOKEN_RE = re.compile(r"\{ref(\d*)\}", re.IGNORECASE)
+_POOL_REF_TOKEN_RE = re.compile(r"\{\{ref\d*\}\}|\{ref(\d*)\}", re.IGNORECASE)
 
 AgentBatchMode = Literal["auto", "single-turn", "per-item"]
 ResolvedBatchMode = Literal["single-turn", "per-item"]
@@ -90,10 +93,7 @@ AgentBatchStatus = Literal["completed", "partial", "awaiting_approval", "failed"
 AgentBatchItemStatus = Literal["matched", "unmatched", "failed", "awaiting_approval", "skipped"]
 MatchMethod = Literal["exact", "prompt_similarity", "positional", "single_item"]
 
-_SIGNED_URL_RE = re.compile(
-    r"https?://(?:flow-content\.google|lh3\.google(?:usercontent)?\.com"
-    r"|storage\.googleapis\.com|[A-Za-z0-9.-]+\.googlevideo\.com)/[^\s\"'<>]+"
-)
+_SIGNED_URL_RE = _lumen_wire.SIGNED_URL_RE
 _TOKEN_RE = re.compile(r"[a-z0-9]+")
 _NON_SAFE_STEM_RE = re.compile(r"[^A-Za-z0-9_-]+")
 _KNOWN_IMAGE_EXTS: frozenset[str] = frozenset({".jpg", ".jpeg", ".png", ".webp", ".gif"})
@@ -141,8 +141,7 @@ _STOPWORDS: frozenset[str] = frozenset(
 
 
 # This is made by Lumen.
-def _strip_signed_urls(text: str) -> str:
-    return _SIGNED_URL_RE.sub("[redacted-media-url]", text)
+_strip_signed_urls = _lumen_wire.strip_signed_urls
 
 
 def _clean_opt(text: str | None) -> str | None:
@@ -599,6 +598,8 @@ def _bind_item_prompt_for_pool(
 
         def _remap(match: re.Match[str]) -> str:
             digits = match.group(1)
+            if digits is None:
+                return match.group(0)
             local_idx = 1 if not digits else int(digits)
             if 1 <= local_idx <= len(mapped):
                 return f"{{ref{mapped[local_idx - 1]}}}"
@@ -910,6 +911,29 @@ def _optimal_pairs(
     return [(assigned_t[j], j) for j in range(n_outputs) if assigned_t[j] >= 0]
 
 
+def _is_pair_rejected(
+    scores: list[list[float]],
+    item_idx: int,
+    out_idx: int,
+    *,
+    n_items: int,
+    has_out_prompt: bool,
+) -> bool:
+    if n_items <= 1 or not has_out_prompt:
+        return False
+    score = scores[item_idx][out_idx]
+    if score < 0.18:
+        return True
+    if score < 0.50:
+        best_other = max(
+            (scores[k][out_idx] for k in range(n_items) if k != item_idx),
+            default=0.0,
+        )
+        if best_other - score >= 0.25:
+            return True
+    return False
+
+
 # This is made by Lumen.
 def match_outputs_to_items(
     items: Sequence[AgentBatchItem],
@@ -940,6 +964,9 @@ def match_outputs_to_items(
     matched: dict[int, tuple[lumen_agent_threads.AgentGeneratedOutput, float, MatchMethod]] = {}
     used_outputs: set[int] = set()
     for item_idx, out_idx in pairs:
+        has_prompt = bool((outputs[out_idx].prompt or "").strip())
+        if _is_pair_rejected(scores, item_idx, out_idx, n_items=n_items, has_out_prompt=has_prompt):
+            continue
         used_outputs.add(out_idx)
         score = scores[item_idx][out_idx]
         if exacts[item_idx][out_idx]:
@@ -971,22 +998,24 @@ def _extract_turn_image_outputs(
     local_seen: set[str] = set()
 
     for out in turn_result.outputs:
-        if out.media_id in seen_media_ids or out.media_id in local_seen:
+        key = out.media_id
+        if key and (key in seen_media_ids or key in local_seen):
             continue
-        added = added_by_id.get(out.media_id)
+        added = added_by_id.get(key)
         mtype = (
             out.media_type if out.media_type != "unknown" else (added.media_type if added else "")
         )
-        if mtype != "image" or out.status != "success":
+        if mtype != "image" or out.status not in ("success", "failed"):
             continue
-        local_seen.add(out.media_id)
+        if key:
+            local_seen.add(key)
         prompt_text = out.prompt or (added.prompt_excerpt if added else None)
         collected.append(
             lumen_agent_threads.AgentGeneratedOutput(
                 media_id=out.media_id,
                 workflow_id=out.workflow_id or (added.workflow_id if added else None),
                 media_type="image",
-                status="success",
+                status=out.status,
                 aspect_ratio=out.aspect_ratio,
                 model=_clean_opt(out.model),
                 model_key=out.model_key,
@@ -1233,6 +1262,7 @@ def _record_chunk_outcomes(
     offset: int,
     turn_res: lumen_agent_chat.AgentSayResult,
     matched: dict[int, tuple[lumen_agent_threads.AgentGeneratedOutput, float, MatchMethod]],
+    failed_matched: dict[int, lumen_agent_threads.AgentGeneratedOutput],
     results: list[AgentBatchItemResult],
 ) -> None:
     for local_idx, item in enumerate(chunk):
@@ -1240,6 +1270,22 @@ def _record_chunk_outcomes(
         if local_idx in matched:
             out, score, method = matched[local_idx]
             results[global_idx] = _build_item_result_from_match(item, turn_res, out, score, method)
+        elif local_idx in failed_matched:
+            fout = failed_matched[local_idx]
+            results[global_idx] = AgentBatchItemResult(
+                item_id=item.id,
+                prompt=item.prompt,
+                status="failed",
+                thread_id=turn_res.thread_id,
+                turn_id=turn_res.turn_id,
+                media_id=fout.media_id or None,
+                workflow_id=fout.workflow_id,
+                media_type=fout.media_type,
+                generated_prompt=fout.prompt,
+                error=(
+                    _clean_opt(fout.error_message) or "Generation failed or was filtered by Flow."
+                ),
+            )
         elif turn_res.status == "awaiting_approval":
             results[global_idx] = AgentBatchItemResult(
                 item_id=item.id,
@@ -1349,17 +1395,51 @@ def _build_turn_plan(
     return plan
 
 
+def _collect_turn_stragglers(
+    detail: lumen_agent_threads.AgentThreadDetail,
+    *,
+    turn_id: str | None,
+    seen_media_ids: set[str],
+    collected: list[lumen_agent_threads.AgentGeneratedOutput],
+) -> int:
+    scoped_turns = [t for t in detail.turns if turn_id and t.turn_id == turn_id] or list(
+        detail.turns[-1:]
+    )
+    added = 0
+    for turn in scoped_turns:
+        for out in turn.outputs:
+            if (
+                out.media_type != "image"
+                or out.status not in ("success", "failed")
+                or (out.media_id and out.media_id in seen_media_ids)
+            ):
+                continue
+            if out.media_id:
+                seen_media_ids.add(out.media_id)
+            collected.append(
+                replace(
+                    out,
+                    model=_clean_opt(out.model),
+                    prompt=_clean_opt(out.prompt),
+                    error_message=_clean_opt(out.error_message),
+                )
+            )
+            added += 1
+    return added
+
+
 async def _recover_thread_stragglers(
     profile_dir: Path,
     project_id: str,
     thread_id: str,
     *,
+    turn_id: str | None = None,
     expected_count: int,
     existing: tuple[lumen_agent_threads.AgentGeneratedOutput, ...],
     seen_media_ids: set[str],
     settings: Settings,
 ) -> tuple[lumen_agent_threads.AgentGeneratedOutput, ...]:
-    """Re-query ``mrlkwd`` when WebChannel closes before async images finish."""
+    """Re-query ``GN0Bre`` directly when WebChannel closes before async images finish."""
     collected = list(existing)
     if len(collected) >= expected_count or not _STRAGGLER_POLL_DELAYS_S:
         return tuple(collected)
@@ -1367,36 +1447,43 @@ async def _recover_thread_stragglers(
         if delay_s > 0:
             await asyncio.sleep(delay_s)
         try:
-            detail = await lumen_agent_threads.get_agent_thread(
+            detail = await lumen_agent_threads.get_agent_thread_detail_direct(
                 profile_dir, project_id, thread_id, settings=settings
             )
         except Exception:
             break
-        added_here = 0
-        for turn in detail.turns:
-            for out in turn.outputs:
-                if (
-                    out.media_type != "image"
-                    or out.status != "success"
-                    or not out.media_id
-                    or out.media_id in seen_media_ids
-                ):
-                    continue
-                seen_media_ids.add(out.media_id)
-                collected.append(
-                    replace(
-                        out,
-                        model=_clean_opt(out.model),
-                        prompt=_clean_opt(out.prompt),
-                        error_message=_clean_opt(out.error_message),
-                    )
-                )
-                added_here += 1
-        if len(collected) >= expected_count:
-            break
-        if added_here == 0 and delay_s == _STRAGGLER_POLL_DELAYS_S[-1]:
+        added = _collect_turn_stragglers(
+            detail, turn_id=turn_id, seen_media_ids=seen_media_ids, collected=collected
+        )
+        if len(collected) >= expected_count or (
+            added == 0 and delay_s == _STRAGGLER_POLL_DELAYS_S[-1]
+        ):
             break
     return tuple(collected)
+
+
+def _match_chunk_with_failures(
+    chunk: Sequence[AgentBatchItem],
+    turn_outputs: Sequence[lumen_agent_threads.AgentGeneratedOutput],
+) -> tuple[
+    dict[int, tuple[lumen_agent_threads.AgentGeneratedOutput, float, MatchMethod]],
+    dict[int, lumen_agent_threads.AgentGeneratedOutput],
+    tuple[lumen_agent_threads.AgentGeneratedOutput, ...],
+]:
+    failed_outs = [out for out in turn_outputs if out.status == "failed"]
+    success_outs = [out for out in turn_outputs if out.status == "success"]
+    failed_matched: dict[int, lumen_agent_threads.AgentGeneratedOutput] = {}
+    if failed_outs:
+        f_pairs, _ = match_outputs_to_items(chunk, failed_outs)
+        for item_idx, (fout, _sc, _meth) in f_pairs.items():
+            failed_matched[item_idx] = fout
+    remaining_indices = [idx for idx in range(len(chunk)) if idx not in failed_matched]
+    remaining_items = [chunk[idx] for idx in remaining_indices]
+    rem_matched, unmatched = match_outputs_to_items(remaining_items, success_outs)
+    matched: dict[int, tuple[lumen_agent_threads.AgentGeneratedOutput, float, MatchMethod]] = {
+        remaining_indices[local_idx]: val for local_idx, val in rem_matched.items()
+    }
+    return matched, failed_matched, unmatched
 
 
 # ---------------------------------------------------------------------------
@@ -1428,27 +1515,24 @@ def _validate_batch_request(request: AgentBatchRequest) -> ResolvedBatchMode:
         raise ConfigurationError(detail=str(exc)) from exc
 
 
-# This is made by Lumen.
-async def run_agent_batch(
+async def _execute_batch_turns(
     profile_dir: Path,
     request: AgentBatchRequest,
+    turn_plan: Sequence[
+        tuple[int, tuple[AgentBatchItem, ...], str, tuple[str, ...], tuple[str, ...]]
+    ],
+    results: list[AgentBatchItemResult],
     *,
-    settings: Settings | None = None,
-) -> AgentBatchResult:
-    """Execute a multi-image Flow Agent batch workflow with matching and housekeeping."""
-    resolved_mode = _validate_batch_request(request)
-    resolved_settings = settings or get_settings()
-    turn_plan = _build_turn_plan(request, resolved_mode)
-
-    results: list[AgentBatchItemResult] = [
-        AgentBatchItemResult(
-            item_id=item.id,
-            prompt=item.prompt,
-            status="skipped",
-            error="Halted: prior turn requires credit approval.",
-        )
-        for item in request.items
-    ]
+    settings: Settings,
+    active_client: FlowApiClient | None,
+    active_page: Any | None,
+) -> tuple[
+    list[str],
+    list[str],
+    list[lumen_agent_threads.AgentGeneratedOutput],
+    list[lumen_agent_threads.AgentPermissionRequest],
+    int,
+]:
     unmatched_all: list[lumen_agent_threads.AgentGeneratedOutput] = []
     pending_perms: list[lumen_agent_threads.AgentPermissionRequest] = []
     seen_media_ids: set[str] = set()
@@ -1470,9 +1554,16 @@ async def run_agent_batch(
             max_credits=remaining if turn_approve else 0,
             timeout_s=request.timeout_s,
         )
-        turn_res = await lumen_agent_chat.say_agent(
-            profile_dir, say_req, settings=resolved_settings
-        )
+        if active_client is not None:
+            turn_res = await lumen_agent_chat.say_agent(
+                profile_dir,
+                say_req,
+                settings=settings,
+                active_client=active_client,
+                active_page=active_page,
+            )
+        else:
+            turn_res = await lumen_agent_chat.say_agent(profile_dir, say_req, settings=settings)
         credits_approved_total += turn_res.credits_approved
         if turn_res.thread_id not in thread_ids:
             thread_ids.append(turn_res.thread_id)
@@ -1492,18 +1583,81 @@ async def run_agent_batch(
                 profile_dir,
                 request.project_id,
                 turn_res.thread_id,
+                turn_id=turn_res.turn_id,
                 expected_count=len(chunk),
                 existing=turn_outputs,
                 seen_media_ids=seen_media_ids,
-                settings=resolved_settings,
+                settings=settings,
             )
-        matched, unmatched = match_outputs_to_items(chunk, turn_outputs)
+        matched, failed_matched, unmatched = _match_chunk_with_failures(chunk, turn_outputs)
         unmatched_all.extend(unmatched)
-        _record_chunk_outcomes(chunk, offset, turn_res, matched, results)
+        _record_chunk_outcomes(chunk, offset, turn_res, matched, failed_matched, results)
 
         if turn_res.status == "awaiting_approval":
             pending_perms.extend(turn_res.pending_permissions)
             break
+    return thread_ids, turn_ids, unmatched_all, pending_perms, credits_approved_total
+
+
+# This is made by Lumen.
+async def run_agent_batch(
+    profile_dir: Path,
+    request: AgentBatchRequest,
+    *,
+    settings: Settings | None = None,
+) -> AgentBatchResult:
+    """Execute a multi-image Flow Agent batch workflow with matching and housekeeping."""
+    resolved_mode = _validate_batch_request(request)
+    resolved_settings = settings or get_settings()
+    turn_plan = _build_turn_plan(request, resolved_mode)
+
+    results: list[AgentBatchItemResult] = [
+        AgentBatchItemResult(
+            item_id=item.id,
+            prompt=item.prompt,
+            status="skipped",
+            error="Halted: prior turn requires credit approval.",
+        )
+        for item in request.items
+    ]
+    can_share_session = "active_client" in inspect.signature(lumen_agent_chat.say_agent).parameters
+    if can_share_session and len(turn_plan) > 1:
+        async with FlowApiClient(profile_dir=profile_dir, settings=resolved_settings) as client:
+            page = await client._checkout_page()  # noqa: SLF001  # pyright: ignore[reportPrivateUsage]
+            try:
+                (
+                    thread_ids,
+                    turn_ids,
+                    unmatched_all,
+                    pending_perms,
+                    credits_approved_total,
+                ) = await _execute_batch_turns(
+                    profile_dir,
+                    request,
+                    turn_plan,
+                    results,
+                    settings=resolved_settings,
+                    active_client=client,
+                    active_page=page,
+                )
+            finally:
+                client._checkin_page(page)  # noqa: SLF001  # pyright: ignore[reportPrivateUsage]
+    else:
+        (
+            thread_ids,
+            turn_ids,
+            unmatched_all,
+            pending_perms,
+            credits_approved_total,
+        ) = await _execute_batch_turns(
+            profile_dir,
+            request,
+            turn_plan,
+            results,
+            settings=resolved_settings,
+            active_client=None,
+            active_page=None,
+        )
 
     await _download_matched_items(profile_dir, request, results, settings=resolved_settings)
     await _rename_matched_items(profile_dir, request, results, settings=resolved_settings)

@@ -37,13 +37,11 @@ from __future__ import annotations
 import asyncio
 import json
 import re
-import secrets
 import time
 import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, cast
-from urllib.parse import urlencode
 
 import structlog
 from playwright.async_api import Error as PlaywrightError
@@ -53,7 +51,9 @@ from gflow_cli.api._flow_workspace import validate_image_file
 from gflow_cli.api._sapisidhash import compute_sapisidhash
 from gflow_cli.api.client import FlowApiClient
 from gflow_cli.api.recaptcha import TokenMinter
+from gflow_cli.api.refusal import unusual_activity_refusal
 from gflow_cli.api.transports import (
+    _lumen_wire,
     lumen_agent_threads,
     lumen_characters,
     lumen_collections,
@@ -61,23 +61,21 @@ from gflow_cli.api.transports import (
 )
 from gflow_cli.api.transports._common import raise_if_known_landing
 from gflow_cli.api.transports._mc_agent_mode import AgentModeMixin
-from gflow_cli.api.transports._mc_common import AGENT_MODE_CHIP, AGENT_PANEL
-from gflow_cli.api.transports._media_trash_wire import (
-    EVAL_FETCH_JS,
-    SCRAPE_WIZ_JS,
-    extract_wiz_token,
+from gflow_cli.api.transports._mc_channel_refusal import (
+    channel_refusal,
+    channel_refusal_reasons,
 )
-from gflow_cli.api.transports.batchexecute import parse_frames, rpc_errors
+from gflow_cli.api.transports._mc_common import AGENT_MODE_CHIP, AGENT_PANEL
 from gflow_cli.api.video import is_media_uuid
 from gflow_cli.config import Settings, get_settings
 from gflow_cli.errors import (
     AuthExpiredError,
     ConfigurationError,
     FlowApiError,
+    GFlowError,
     RateLimitError,
     RecaptchaError,
     TransportTimeoutError,
-    WafRejectionError,
     WireFormatError,
 )
 
@@ -100,6 +98,8 @@ _GRPC_NOT_FOUND = 5
 _PAGE_READY_TIMEOUT_S = 20.0
 _GN0BRE_SETTLE_TIMEOUT_S = 10.0
 _GN0BRE_POLL_S = 1.5
+_ASYNC_OUTPUT_MAX_WAIT_S = 360.0
+_ASYNC_OUTPUT_POLL_S = 3.0
 _ZZL0ZE_SETTLE_TIMEOUT_S = 12.0
 _ZZL0ZE_POLL_S = 2.0
 _MAX_THREAD_PAGES = 100
@@ -107,10 +107,8 @@ _MAX_THREAD_PAGES = 100
 AgentSayStatus = Literal["completed", "awaiting_approval", "error", "cancelled"]
 
 _REF_TOKEN_RE = re.compile(r"\{\{(ref\d*)\}\}|\{(ref(\d*))\}")
-_SIGNED_URL_RE = re.compile(
-    r"https?://(?:flow-content\.google|lh3\.google(?:usercontent)?\.com"
-    r"|storage\.googleapis\.com|[A-Za-z0-9.-]+\.googlevideo\.com)/[^\s\"'<>]+"
-)
+_UNMATCHED_AT_MENTION_RE = re.compile(r"(?<![\w\\])@([A-Z][A-Za-z0-9'-]+)")
+_SIGNED_URL_RE = _lumen_wire.SIGNED_URL_RE
 
 _SCRAPE_AGENT_WIZ_JS = """
 () => {
@@ -272,8 +270,10 @@ async (cfg) => {
   const collectedEvents = [];
   const permDecisions = [];
   const refusedPermissionIds = [];
+  const smFrames = [];
   const handledPerms = new Set();
   let creditsApproved = 0;
+  let kmcUncertain = false;
   let turnId = null;
   let doneCode = null;
   let turnDone = false;
@@ -325,6 +325,12 @@ async (cfg) => {
           for (const entry of frame) {
             if (!Array.isArray(entry) || entry.length < 2) continue;
             if (typeof entry[0] === 'number') lastAid = entry[0];
+            try {
+              const rawEntry = JSON.stringify(entry);
+              if (rawEntry.includes('"__sm__"')) {
+                smFrames.push(rawEntry.slice(0, 4096));
+              }
+            } catch (_e) {}
             const body = entry[1];
             if (!Array.isArray(body) || body.length === 0) continue;
             if (body[0] === 'noop') continue;
@@ -360,9 +366,17 @@ async (cfg) => {
                     (creditsApproved + credits) <= cfg.maxCredits
                   );
                   if (canApprove) {
-                    creditsApproved += credits;
-                    await sendForward([null, null, [permId, true, 1]]);
-                    permDecisions.push([permId, true, 1]);
+                    try {
+                      const kmcRes = await sendForward([null, null, [permId, true, 1]]);
+                      if (!kmcRes || kmcRes.status !== 200) {
+                        kmcUncertain = true;
+                      } else {
+                        creditsApproved += credits;
+                        permDecisions.push([permId, true, 1]);
+                      }
+                    } catch (_kmcErr) {
+                      kmcUncertain = true;
+                    }
                   } else {
                     refusedPermissionIds.push(permId);
                     await sendForward([null, null, [permId]]);
@@ -392,11 +406,13 @@ async (cfg) => {
   }
 
   return {
-    ok: streamStatus === 200 && fwdStatus === 200 && !timedOut,
+    ok: streamStatus === 200 && fwdStatus === 200 && !timedOut && !kmcUncertain,
     timedOut,
     streamStatus,
     fwdStatus,
     streamError,
+    kmcUncertain,
+    smFrames,
     turnId,
     doneCode,
     turnDone,
@@ -638,8 +654,7 @@ class AgentSayResult:
 # ---------------------------------------------------------------------------
 
 
-def _strip_signed_urls(text: str) -> str:
-    return _SIGNED_URL_RE.sub("[redacted-media-url]", text)
+_strip_signed_urls = _lumen_wire.strip_signed_urls
 
 
 # This is made by Lumen.
@@ -774,11 +789,11 @@ def resolve_character_reference(
                 f"Ambiguous character {needle!r} in project {project_id!r} "
                 f"(matches: {ids}). Pass the character entity ID instead."
             ),
-            remediation_hint="Run `gflow character list --project <id>` to inspect entity IDs.",
+            remediation="Run `gflow character list --project <id>` to inspect entity IDs.",
         )
     raise ConfigurationError(
         detail=f"Character {needle!r} not found in project {project_id!r}.",
-        remediation_hint="Run `gflow character list --project <id>` to list available characters.",
+        remediation="Run `gflow character list --project <id>` to list available characters.",
     )
 
 
@@ -816,6 +831,17 @@ def _build_char_name_lookup(
     return by_name, ordered_names
 
 
+def _warn_unmatched_mentions(
+    text: str,
+    *,
+    by_name: dict[str, list[ResolvedCharacterRef]],
+) -> None:
+    for match in _UNMATCHED_AT_MENTION_RE.finditer(text):
+        token = match.group(1)
+        if token.lower() not in by_name:
+            log.warning("lumen.agent_chat.unmatched_character_mention", mention=f"@{token}")
+
+
 def _expand_character_mentions(
     text: str,
     *,
@@ -827,6 +853,7 @@ def _expand_character_mentions(
     if not text:
         return
     if char_pattern is None:
+        _warn_unmatched_mentions(text, by_name=by_name)
         _append_literal(segments, text.replace(r"\@", "@"))
         return
 
@@ -834,7 +861,9 @@ def _expand_character_mentions(
     for match in char_pattern.finditer(text):
         start, end = match.span()
         if start > cursor:
-            _append_literal(segments, text[cursor:start])
+            unmatched = text[cursor:start]
+            _warn_unmatched_mentions(unmatched, by_name=by_name)
+            _append_literal(segments, unmatched)
         token = match.group(0)
         if token.startswith(r"\@"):
             _append_literal(segments, "@" + token[2:])
@@ -855,10 +884,13 @@ def _expand_character_mentions(
             segments.append([None, [None, None, [char.entity_id, char.display_name]]])
             mentioned_chars.append(char)
         else:
+            _warn_unmatched_mentions(token, by_name=by_name)
             _append_literal(segments, token)
         cursor = end
     if cursor < len(text):
-        _append_literal(segments, text[cursor:])
+        tail = text[cursor:]
+        _warn_unmatched_mentions(tail, by_name=by_name)
+        _append_literal(segments, tail)
 
 
 def _compile_character_pattern(ordered_names: Sequence[str]) -> re.Pattern[str] | None:
@@ -883,7 +915,7 @@ def _resolve_ref_placeholder(
                 f"Prompt placeholder {token} is out of range: "
                 f"{len(media_refs)} --ref argument(s) provided."
             ),
-            remediation_hint=(
+            remediation=(
                 "Pass enough --ref options (1-based: {ref}/{ref1}, {ref2}, ...) "
                 "or escape literal braces as {{ref}}."
             ),
@@ -1056,52 +1088,7 @@ def parse_webchannel_frames(text: str) -> list[Any]:
 # ---------------------------------------------------------------------------
 
 
-def _build_batchexecute_post(
-    rpcid: str,
-    payload_obj: list[Any],
-    *,
-    at: str,
-    fsid: str | None,
-    bl: str | None,
-    source_path: str,
-) -> tuple[str, str]:
-    params: dict[str, str] = {
-        "rpcids": rpcid,
-        "source-path": source_path,
-        "hl": "en",
-        "_reqid": str(100_000 + secrets.randbelow(899_999)),
-        "rt": "c",
-    }
-    if bl:
-        params["bl"] = bl
-    if fsid:
-        params["f.sid"] = fsid
-    url = f"{_BATCHEXECUTE}?{urlencode(params)}"
-    inner = json.dumps(payload_obj, separators=(",", ":"))
-    envelope = json.dumps([[[rpcid, inner, None, "generic"]]], separators=(",", ":"))
-    body = urlencode({"f.req": envelope, "at": at})
-    return url, body
-
-
-async def _scrape_wiz_tokens(page: Page) -> tuple[str, str | None, str | None]:
-    raw_eval = await page.evaluate(SCRAPE_WIZ_JS)
-    tokens_res: dict[str, str] = (
-        cast("dict[str, str]", raw_eval) if isinstance(raw_eval, dict) else {}
-    )
-    at = str(tokens_res.get("at", "")).strip()
-    fsid = str(tokens_res.get("fsid", "")).strip() or None
-    bl = str(tokens_res.get("bl", "")).strip() or None
-    if not at:
-        try:
-            content = await page.content()
-        except PlaywrightError:
-            content = ""
-        at = extract_wiz_token(content, "SNlM0e") or ""
-        fsid = fsid or extract_wiz_token(content, "FdrFJe")
-        bl = bl or extract_wiz_token(content, "cfb2h")
-    if not at:
-        raise AuthExpiredError("Signed out of Flow: missing 'at' token in page", charged="no")
-    return at, fsid, bl
+_build_batchexecute_post = _lumen_wire.build_batchexecute_post
 
 
 async def _page_rpc(
@@ -1112,42 +1099,13 @@ async def _page_rpc(
     source_path: str,
     target_label: str | None = None,
 ) -> Any:
-    at, fsid, bl = await _scrape_wiz_tokens(page)
-    url, body = _build_batchexecute_post(
-        rpcid, payload_obj, at=at, fsid=fsid, bl=bl, source_path=source_path
-    )
-    res = cast(
-        "dict[str, Any]",
-        await page.evaluate(EVAL_FETCH_JS, {"url": url, "body": body}),
-    )
-    status = cast("int", res.get("status", 0))
-    text = cast("str", res.get("text", ""))
-    if status != 200:
-        raise FlowApiError(
-            f"HTTP {status} from Flow batchexecute {rpcid}",
-            status=status,
-            route=f"batchexecute:{rpcid}",
-            charged="no",
-        )
-    frames = [p for r, p in parse_frames(text) if r == rpcid]
-    if frames:
-        return frames[0]
-    errors = rpc_errors(text)
-    code = next((e.code for e in errors if e.code is not None), None)
-    if code == _GRPC_NOT_FOUND:
-        raise FlowApiError(
-            f"{target_label or 'Resource'} not found on flow.google.com (rpc={rpcid}, code={code})",
-            status=404,
-            code=code,
-            route=f"batchexecute:{rpcid}",
-            charged="no",
-        )
-    raise FlowApiError(
-        f"{rpcid} rejected by Flow (code={code})",
-        status=status,
-        code=code,
-        route=f"batchexecute:{rpcid}",
-        charged="no",
+    return await _lumen_wire.page_rpc(
+        page,
+        rpcid,
+        payload_obj,
+        source_path=source_path,
+        target_label=target_label,
+        at_label="lumen.agent_chat",
     )
 
 
@@ -1220,7 +1178,10 @@ async def _restore_panel_state(page: Page, *, was_panel_open: bool, was_chip_pre
         if not was_chip_pressed and await page.locator(AGENT_MODE_CHIP).first.count():
             await AgentModeMixin._exit_agent_mode(page)  # noqa: SLF001  # pyright: ignore[reportPrivateUsage]
     except Exception as exc:  # noqa: BLE001 - best-effort cleanup must not mask turn result
-        log.warning("lumen.agent_chat.panel_restore_failed", error=str(exc)[:200])
+        log.warning(
+            "lumen.agent_chat.panel_restore_failed",
+            error=_lumen_wire.redact_error_text(str(exc))[:200],
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -1389,44 +1350,102 @@ async def _verify_existing_thread(page: Page, project_id: str, thread_id: str) -
 # ---------------------------------------------------------------------------
 
 
-def _raise_for_webchannel_failure(raw: dict[str, Any], *, timeout_s: float) -> None:
+def _raise_for_sm_refusals(raw: dict[str, Any]) -> None:
+    sm_raw = raw.get("smFrames")
+    if not isinstance(sm_raw, list):
+        return
+    fwd_sent = raw.get("fwdStatus") == 200
+    reasons: list[str] = []
+    for frame in cast("list[Any]", sm_raw):
+        if isinstance(frame, str):
+            reasons.extend(channel_refusal_reasons(frame))
+    if not reasons:
+        return
+    waf = channel_refusal(reasons)
+    if waf is not None:
+        if not fwd_sent:
+            waf.charged = "no"
+            waf.next_action = "wait"
+        raise waf
+    typed = _lumen_wire.classify_error_reasons(
+        reasons,
+        route="webchannel:streamCreationAgentChat",
+        charged="maybe" if fwd_sent else "no",
+        next_action="reconcile" if fwd_sent else "wait",
+    )
+    if typed is not None:
+        raise typed
+
+
+def _raise_for_webchannel_failure(raw: dict[str, Any], *, timeout_s: float) -> bool:
+    """Raise typed errors on WebChannel refusals/uncertain spend.
+
+    Returns ``True`` when the forward POST succeeded (HTTP 200) but the stream dropped before
+    ``turnDone`` so the caller should poll ``GN0Bre`` for the remaining timeout budget.
+    """
+    _raise_for_sm_refusals(raw)
+    if raw.get("kmcUncertain"):
+        raise TransportTimeoutError(
+            detail="Credit approval (Kmc) outcome uncertain; check Flow before retrying",
+            route="agent:webchannel",
+            charged="maybe",
+            next_action="reconcile",
+            retryable=False,
+        )
     if raw.get("timedOut"):
         raise TransportTimeoutError(
             detail=f"Flow Agent chat turn timed out after {timeout_s:.0f}s",
             route="agent:webchannel",
             charged="maybe",
+            next_action="reconcile",
+            retryable=False,
         )
     if raw.get("ok"):
-        return
+        return False
+    fwd_sent = raw.get("fwdStatus") == 200
     status = int(raw.get("status") or raw.get("streamStatus") or raw.get("fwdStatus") or 0)
     stage = str(raw.get("stage") or "stream")
-    detail = _strip_signed_urls(str(raw.get("detail") or raw.get("streamError") or ""))
+    detail = _lumen_wire.redact_error_text(str(raw.get("detail") or raw.get("streamError") or ""))
     if status == 401:
         raise AuthExpiredError(
             f"WebChannel {stage} returned HTTP 401: {detail}",
             status=401,
             route="agent:webchannel",
             charged="no",
+            next_action="reauth",
         )
     if status == 403 or "PUBLIC_ERROR_UNUSUAL_ACTIVITY" in detail:
-        raise WafRejectionError(
+        is_init = stage == "init" and not fwd_sent
+        raise unusual_activity_refusal(
             f"WebChannel {stage} returned HTTP {status or 403}: {detail}",
-            status=status or 403,
             route="agent:webchannel",
-            charged="no",
+            charged="no" if is_init else "maybe",
+            next_action="wait" if is_init else "reconcile",
         )
     if status == 429:
-        raise RateLimitError(
+        err = RateLimitError(
             f"WebChannel {stage} returned HTTP 429: {detail}",
             status=429,
             route="agent:webchannel",
             charged="no",
         )
+        err.next_action = "wait"
+        err.retryable = False
+        raise err
+    if fwd_sent and (not raw.get("turnDone") or raw.get("streamError")):
+        log.warning(
+            "lumen.agent_chat.stream_dropped_recovering",
+            status=status,
+            stream_error=detail[:160],
+        )
+        return True
     raise FlowApiError(
         f"Flow Agent WebChannel {stage} failed (HTTP {status}): {detail}",
         status=status or None,
         route="agent:webchannel",
-        charged="maybe" if stage == "stream" else "no",
+        charged="maybe" if (stage == "stream" or fwd_sent) else "no",
+        next_action="reconcile" if (stage == "stream" or fwd_sent) else "none",
+        retryable=False,
     )
 
 
@@ -1475,9 +1494,10 @@ async def _read_authoritative_turn(
     *,
     expected_turn_number: int,
     expected_turn_id: str | None,
+    settle_timeout_s: float = _GN0BRE_SETTLE_TIMEOUT_S,
 ) -> lumen_agent_threads.AgentTurn | None:
     source_path = f"/project/{project_id}"
-    deadline = time.monotonic() + _GN0BRE_SETTLE_TIMEOUT_S
+    deadline = time.monotonic() + max(0.0, settle_timeout_s)
     best: lumen_agent_threads.AgentTurn | None = None
     while True:
         try:
@@ -1569,6 +1589,14 @@ def _resolve_turn_status(
         return "error", ()
     if turn.state == "cancelled":
         return "cancelled", ()
+    if turn.state == "in_progress":
+        raise TransportTimeoutError(
+            detail="Flow Agent turn is still in progress after wait budget",
+            route="agent:webchannel",
+            charged="maybe",
+            next_action="reconcile",
+            retryable=False,
+        )
     return "completed", ()
 
 
@@ -1601,6 +1629,66 @@ async def _mint_chat_token(page: Page) -> str:
             await asyncio.sleep(0.5)
 
 
+async def _outputs_have_signed_urls(
+    page: Page,
+    project_id: str,
+    outputs: Sequence[lumen_agent_threads.AgentGeneratedOutput],
+) -> bool:
+    for out in outputs:
+        if out.status != "success" or not out.media_id:
+            continue
+        try:
+            raw_media = await _page_rpc(
+                page,
+                lumen_media.GET_MEDIA_RPC,
+                lumen_media.build_get_media_payload(out.media_id),
+                source_path=f"/project/{project_id}",
+                target_label=f"Media {out.media_id!r}",
+            )
+            lumen_media.parse_get_media_response(raw_media)
+        except (FlowApiError, WireFormatError):
+            return False
+    return True
+
+
+async def _wait_for_async_outputs_ready(
+    page: Page,
+    project_id: str,
+    thread_id: str,
+    turn: lumen_agent_threads.AgentTurn,
+    *,
+    expected_turn_number: int,
+    expected_turn_id: str | None,
+    budget_s: float,
+) -> lumen_agent_threads.AgentTurn:
+    deadline = time.monotonic() + max(0.0, min(budget_s, _ASYNC_OUTPUT_MAX_WAIT_S))
+    current = turn
+    while True:
+        all_terminal = all(
+            out.status in ("success", "failed", "canceled") for out in current.outputs
+        )
+        if all_terminal and await _outputs_have_signed_urls(page, project_id, current.outputs):
+            return current
+        if time.monotonic() >= deadline:
+            return current
+        await asyncio.sleep(min(_ASYNC_OUTPUT_POLL_S, max(0.0, deadline - time.monotonic())))
+        try:
+            raw = await _page_rpc(
+                page,
+                lumen_agent_threads.GET_THREAD_RPC,
+                lumen_agent_threads.build_get_thread_payload(thread_id),
+                source_path=f"/project/{project_id}",
+                target_label=f"Agent thread {thread_id!r}",
+            )
+            detail = lumen_agent_threads.parse_thread_detail(project_id, raw)
+            match = _select_turn(detail.turns, expected_turn_number, expected_turn_id)
+            if match is not None:
+                current = match
+        except FlowApiError as exc:
+            if exc.code != _GRPC_NOT_FOUND:
+                raise
+
+
 async def _execute_turn_on_page(
     page: Page,
     request: AgentSayRequest,
@@ -1609,6 +1697,7 @@ async def _execute_turn_on_page(
     uploaded_by_pos: dict[int, ResolvedMediaRef],
     uploaded_media_ids: frozenset[str],
 ) -> AgentSayResult:
+    started_at = time.monotonic()
     source_path = f"/project/{request.project_id}"
     wiz_info = await _ensure_project_page_ready(page, request.project_id)
     raw_before = await _page_rpc(
@@ -1680,7 +1769,10 @@ async def _execute_turn_on_page(
             },
         ),
     )
-    _raise_for_webchannel_failure(wc_raw, timeout_s=request.timeout_s)
+    dropped_stream = _raise_for_webchannel_failure(wc_raw, timeout_s=request.timeout_s)
+    elapsed_s = time.monotonic() - started_at
+    remaining_s = max(0.0, request.timeout_s - elapsed_s)
+    settle_s = remaining_s if dropped_stream else _GN0BRE_SETTLE_TIMEOUT_S
 
     stream_turn = _decode_stream_fallback_turn(
         request.project_id, thread_id, turn_number, user_message, wc_raw
@@ -1691,8 +1783,23 @@ async def _execute_turn_on_page(
         thread_id,
         expected_turn_number=turn_number,
         expected_turn_id=stream_turn.turn_id,
+        settle_timeout_s=settle_s,
     )
     final_turn = auth_turn or stream_turn
+    if request.download_dir is not None and any(
+        out.status in ("pending", "scheduled") or out.media_type == "video"
+        for out in final_turn.outputs
+    ):
+        rem_async = max(0.0, request.timeout_s - (time.monotonic() - started_at))
+        final_turn = await _wait_for_async_outputs_ready(
+            page,
+            request.project_id,
+            thread_id,
+            final_turn,
+            expected_turn_number=turn_number,
+            expected_turn_id=final_turn.turn_id or stream_turn.turn_id,
+            budget_s=rem_async,
+        )
     _after, diff = await _read_after_snapshot(
         page,
         request.project_id,
@@ -1752,66 +1859,33 @@ async def _download_turn_outputs(
 # ---------------------------------------------------------------------------
 
 
-# This is made by Lumen.
-async def say_agent(
+async def _run_download_for_result(
     profile_dir: Path,
     request: AgentSayRequest,
+    result: AgentSayResult,
     *,
-    settings: Settings | None = None,
+    settings: Settings,
 ) -> AgentSayResult:
-    """Execute one Flow Agent chat turn on ``flow.google.com``."""
-    if not request.prompt.strip():
-        raise ConfigurationError(detail="PROMPT must not be empty or blank.")
-    try:
-        validate_spend_options(
-            approve_spend=request.approve_spend,
-            max_credits=request.max_credits,
-        )
-    except ValueError as exc:
-        raise ConfigurationError(detail=str(exc)) from exc
-
-    classified_refs = await _classify_refs(request.refs)
-    resolved_settings = settings or get_settings()
-
-    async with FlowApiClient(profile_dir=profile_dir, settings=resolved_settings) as client:
-        uploaded_by_pos, uploaded_media_ids = await _upload_local_refs(
-            client, request.project_id, classified_refs
-        )
-        page = await client._checkout_page()  # noqa: SLF001  # pyright: ignore[reportPrivateUsage]
-        was_panel_open, was_chip_pressed = await _capture_panel_state(page)
-        try:
-            result = await _execute_turn_on_page(
-                page,
-                request,
-                classified_refs=classified_refs,
-                uploaded_by_pos=uploaded_by_pos,
-                uploaded_media_ids=uploaded_media_ids,
-            )
-        finally:
-            await _restore_panel_state(
-                page,
-                was_panel_open=was_panel_open,
-                was_chip_pressed=was_chip_pressed,
-            )
-            client._checkin_page(page)  # noqa: SLF001  # pyright: ignore[reportPrivateUsage]
-
     if request.download_dir is None:
         return result
-
-    media_ids = _collect_download_media_ids(
-        lumen_agent_threads.AgentTurn(
-            turn_index=1,
-            outputs=result.outputs,
-        ),
+    target_ids = _collect_download_media_ids(
+        lumen_agent_threads.AgentTurn(turn_index=1, outputs=result.outputs),
         result.workspace_diff,
     )
-    downloaded = await _download_turn_outputs(
-        profile_dir,
-        request.project_id,
-        media_ids,
-        request.download_dir,
-        settings=resolved_settings,
-    )
+    try:
+        downloaded = await _download_turn_outputs(
+            profile_dir,
+            request.project_id,
+            target_ids,
+            request.download_dir,
+            settings=settings,
+        )
+    except GFlowError as exc:
+        exc.completed_media_ids = list(target_ids)
+        exc.charged = "yes" if result.credits_approved > 0 else "no"
+        exc.next_action = "reconcile"
+        exc.retryable = False
+        raise
     return AgentSayResult(
         project_id=result.project_id,
         thread_id=result.thread_id,
@@ -1827,3 +1901,81 @@ async def say_agent(
         downloaded_paths=downloaded,
         credits_approved=result.credits_approved,
     )
+
+
+async def _say_with_open_client(
+    client: FlowApiClient,
+    profile_dir: Path,
+    request: AgentSayRequest,
+    *,
+    classified_refs: Sequence[tuple[str, str | Path]],
+    settings: Settings,
+    active_page: Page | None = None,
+) -> AgentSayResult:
+    uploaded_by_pos, uploaded_media_ids = await _upload_local_refs(
+        client, request.project_id, classified_refs
+    )
+    owns_page = active_page is None
+    page = active_page if active_page is not None else await client._checkout_page()  # noqa: SLF001  # pyright: ignore[reportPrivateUsage]
+    was_panel_open, was_chip_pressed = await _capture_panel_state(page)
+    try:
+        result = await _execute_turn_on_page(
+            page,
+            request,
+            classified_refs=classified_refs,
+            uploaded_by_pos=uploaded_by_pos,
+            uploaded_media_ids=uploaded_media_ids,
+        )
+    finally:
+        await _restore_panel_state(
+            page,
+            was_panel_open=was_panel_open,
+            was_chip_pressed=was_chip_pressed,
+        )
+        if owns_page:
+            client._checkin_page(page)  # noqa: SLF001  # pyright: ignore[reportPrivateUsage]
+    return await _run_download_for_result(profile_dir, request, result, settings=settings)
+
+
+# This is made by Lumen.
+async def say_agent(
+    profile_dir: Path,
+    request: AgentSayRequest,
+    *,
+    settings: Settings | None = None,
+    active_client: FlowApiClient | None = None,
+    active_page: Page | None = None,
+) -> AgentSayResult:
+    """Execute one Flow Agent chat turn on ``flow.google.com``."""
+    if not request.prompt.strip():
+        raise ConfigurationError(detail="PROMPT must not be empty or blank.")
+    try:
+        validate_spend_options(
+            approve_spend=request.approve_spend,
+            max_credits=request.max_credits,
+        )
+    except ValueError as exc:
+        raise ConfigurationError(detail=_lumen_wire.redact_error_text(str(exc))) from exc
+
+    classified_refs = await _classify_refs(request.refs)
+    resolved_settings = settings or get_settings()
+
+    if active_client is not None:
+        return await _say_with_open_client(
+            active_client,
+            profile_dir,
+            request,
+            classified_refs=classified_refs,
+            settings=resolved_settings,
+            active_page=active_page,
+        )
+
+    async with FlowApiClient(profile_dir=profile_dir, settings=resolved_settings) as client:
+        return await _say_with_open_client(
+            client,
+            profile_dir,
+            request,
+            classified_refs=classified_refs,
+            settings=resolved_settings,
+            active_page=active_page,
+        )

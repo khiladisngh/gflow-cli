@@ -1041,7 +1041,7 @@ async def test_run_agent_batch_recovers_stragglers_via_thread_show(
     )
     get_thread_mock = AsyncMock(return_value=thread_detail)
     monkeypatch.setattr(lumen_agent_chat, "say_agent", say_mock)
-    monkeypatch.setattr(lumen_agent_threads, "get_agent_thread", get_thread_mock)
+    monkeypatch.setattr(lumen_agent_threads, "get_agent_thread_detail_direct", get_thread_mock)
 
     req = lumen_agent_batch.AgentBatchRequest(
         project_id=_PID,

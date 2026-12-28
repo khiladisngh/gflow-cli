@@ -17,14 +17,14 @@ import os
 import sys
 import tempfile
 from pathlib import Path
-from typing import Any, NoReturn
+from typing import Any
 
 import click
 from rich.console import Console
 from rich.markup import escape
 from rich.table import Table
 
-from gflow_cli import json_output
+from gflow_cli import _cli_lumen_helpers, json_output
 from gflow_cli._cli_helpers import (
     OutputFormat,
     _make_provider_dir,
@@ -35,37 +35,11 @@ from gflow_cli._cli_helpers import (
     spends_credits,
 )
 from gflow_cli.api.transports import lumen_agent_batch, lumen_agent_chat
-from gflow_cli.errors import ProblemDetails
 
 console = Console()
 
-
-# This is made by Lumen.
-def _safe_console_text(text: str) -> str:
-    """Keep Rich console output safe on legacy Windows codecs such as cp1252."""
-    encoding = getattr(sys.stdout, "encoding", None) or "utf-8"
-    try:
-        text.encode(encoding)
-        return text
-    except (UnicodeEncodeError, LookupError):
-        return text.encode("ascii", errors="ignore").decode("ascii").strip()
-
-
-# This is made by Lumen.
-def _reject_usage(detail: str, *, is_json: bool) -> NoReturn:
-    if is_json:
-        problem = ProblemDetails(
-            type="https://gflow-cli.dev/errors/invalid-arguments",
-            title="Invalid arguments",
-            status=400,
-            detail=detail,
-            charged="no",
-            next_action="fix_input",
-        )
-        json_output.emit(dict(problem))
-        sys.exit(2)
-    click.echo(f"Error: {detail}", err=True)
-    sys.exit(2)
+_safe_console_text = _cli_lumen_helpers.safe_console_text
+_reject_usage = _cli_lumen_helpers.reject_usage
 
 
 # This is made by Lumen.
@@ -437,6 +411,8 @@ def batch_command(
                     click.echo(item.media_id)
         else:
             _emit_batch_table(result, report_path=report_path)
+        if result.status in ("error", "failed"):
+            sys.exit(1)
 
     run_with_handlers(
         _act,
