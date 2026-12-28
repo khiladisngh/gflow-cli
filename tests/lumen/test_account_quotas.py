@@ -658,7 +658,7 @@ async def test_refresh_renews_expired_session_and_retries(
         del m, settings
         attempts["n"] += 1
         if attempts["n"] == 1:
-            raise AuthExpiredError(detail="expired", remediation_hint="orig hint")
+            raise AuthExpiredError(detail="expired", remediation="orig hint")
         return expected
 
     renewed_calls: list[str] = []
@@ -700,7 +700,7 @@ async def test_failed_refresh_preserves_original_auth_error(
     monkeypatch.setattr(
         lumen_quotas,
         "_fetch_once",
-        AsyncMock(side_effect=AuthExpiredError(detail="expired", remediation_hint="keep me")),
+        AsyncMock(side_effect=AuthExpiredError(detail="expired", remediation="keep me")),
     )
 
     async def fake_renew(pdir: Path, *, source: str = "renew") -> RenewResult:
@@ -713,7 +713,7 @@ async def test_failed_refresh_preserves_original_auth_error(
     monkeypatch.setattr(lumen_quotas, "renew_profile", fake_renew)
     with pytest.raises(AuthExpiredError) as caught:
         await lumen_quotas.inspect_account_quotas("demo", refresh=True, settings=_test_settings())
-    assert caught.value.remediation_hint == "keep me"
+    assert caught.value.remediation == "keep me"
 
 
 # ---------------------------------------------------------------------------

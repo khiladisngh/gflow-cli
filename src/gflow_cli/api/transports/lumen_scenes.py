@@ -29,6 +29,7 @@ from gflow_cli.api.client import FlowApiClient
 from gflow_cli.api.credit_cap import enforce_credit_cap
 from gflow_cli.api.flow_wire import WireReadUnavailable
 from gflow_cli.api.transports import (
+    _lumen_wire,
     lumen_collections,
     lumen_image_edit,
     lumen_media,
@@ -91,12 +92,12 @@ from gflow_cli.api.transports._lumen_scene_wire import (
     resolve_clip_selector,
     resolve_scene_ref,
 )
-from gflow_cli.api.transports._ui_common import _is_allowed_download_host
 from gflow_cli.api.video import is_media_uuid
 from gflow_cli.config import Settings, get_settings
 from gflow_cli.errors import (
     ConfigurationError,
     FlowApiError,
+    InsufficientCreditsError,
     MediaDownloadError,
     SceneConcatError,
     TransportTimeoutError,
@@ -1249,23 +1250,17 @@ async def _download_single_clip_direct(
         f"Clip {clip.media_id!r}",
     )
     target = lumen_media.parse_get_media_response(raw_media)
-    if not _is_allowed_download_host(target.download_url):
-        raise WireFormatError(
-            detail="Refused unexpected video download host",
-            route=f"batchexecute:{GET_MEDIA_RPC}",
-        )
-    resp = await client.get(target.download_url, headers={"user-agent": headers["user-agent"]})
-    if resp.status_code != 200:
-        raise MediaDownloadError(
-            media_id=clip.media_id,
-            detail=f"HTTP {resp.status_code} downloading scene clip {clip.media_id}",
-            route="flow-content.google",
-            charged="no",
-        )
-    lumen_media._verify_download_bytes(
-        resp.content, target=target, content_type=resp.headers.get("content-type")
+    data, content_type = await _lumen_wire.fetch_signed_direct(
+        client,
+        target.download_url,
+        user_agent=headers["user-agent"],
+        media_id=clip.media_id,
+        route="flow-content.google",
+        item="scene clip",
+        charged="no",
     )
-    return resp.content
+    lumen_media._verify_download_bytes(data, target=target, content_type=content_type)
+    return data
 
 
 async def _download_single_clip_page(
@@ -1282,23 +1277,15 @@ async def _download_single_clip_page(
         f"Clip {clip.media_id!r}",
     )
     target = lumen_media.parse_get_media_response(raw_media)
-    if not _is_allowed_download_host(target.download_url):
-        raise WireFormatError(
-            detail="Refused unexpected video download host",
-            route=f"batchexecute:{GET_MEDIA_RPC}",
-        )
-    resp = await page.request.get(target.download_url)
-    if resp.status != 200:
-        raise MediaDownloadError(
-            media_id=clip.media_id,
-            detail=f"HTTP {resp.status} downloading scene clip {clip.media_id}",
-            route="flow-content.google",
-            charged="no",
-        )
-    body = await resp.body()
-    lumen_media._verify_download_bytes(
-        body, target=target, content_type=resp.headers.get("content-type")
+    body, content_type = await _lumen_wire.fetch_signed_page(
+        page,
+        target.download_url,
+        media_id=clip.media_id,
+        route="flow-content.google",
+        item="scene clip",
+        charged="no",
     )
+    lumen_media._verify_download_bytes(body, target=target, content_type=content_type)
     return body
 
 
@@ -1440,7 +1427,12 @@ async def _run_single_clip_upsample(
                 f"requires {plan.quoted_credits} credits, balance is {plan.account_credits}. "
                 "Nothing was submitted."
             )
-            raise ConfigurationError(msg)
+            raise InsufficientCreditsError(
+                msg,
+                route=f"batchexecute:{UPSAMPLE_VIDEO_RPC}",
+                charged="no",
+                next_action="wait",
+            )
     clip = scene.clips[0]
     if not clip.media_id:
         raise WireFormatError(
@@ -1449,12 +1441,19 @@ async def _run_single_clip_upsample(
         )
     out_path.parent.mkdir(parents=True, exist_ok=True)
     async with FlowApiClient(profile_dir=profile_dir, settings=settings) as client:
-        saved = await client.upsample_video(
-            media_id=clip.media_id,
-            project_id=scene.project_id,
-            scale=plan.resolution,
-            out_path=out_path,
-        )
+        try:
+            saved = await client.upsample_video(
+                media_id=clip.media_id,
+                project_id=scene.project_id,
+                scale=plan.resolution,
+                out_path=out_path,
+            )
+        except (MediaDownloadError, WireFormatError) as exc:
+            exc.charged = "yes" if plan.quoted_credits > 0 else "no"
+            exc.next_action = "reconcile"
+            exc.retryable = False
+            exc.completed_media_ids = [clip.media_id]
+            raise
     final_path = Path(str(saved))
     size_bytes = final_path.stat().st_size if final_path.exists() else 0
     return SceneExportResult(

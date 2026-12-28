@@ -35,6 +35,7 @@ from gflow_cli.api.client import FlowApiClient
 from gflow_cli.api.credit_cap import enforce_credit_cap
 from gflow_cli.api.submit_policy import DirectAttemptEnded, Indeterminate, NotSent
 from gflow_cli.api.transports import (
+    _lumen_wire,
     lumen_image_edit,
     lumen_media,
     lumen_quotas,
@@ -105,6 +106,7 @@ from gflow_cli.config import Settings, get_settings
 from gflow_cli.errors import (
     ConfigurationError,
     FlowApiError,
+    InsufficientCreditsError,
     NetworkError,
     WireFormatError,
 )
@@ -502,7 +504,7 @@ async def _resolve_selector_batch(
                 "video.mention_unresolved",
                 project_id=ctx.project_id,
                 mention=selector,
-                detail=str(exc),
+                detail=_lumen_wire.redact_error_text(str(exc)),
             )
             continue
         if eid not in seen_ids:
@@ -543,10 +545,13 @@ def enforce_video_credit_budget(quote: VideoCreditQuote, *, max_credits: int | N
         route=f"batchexecute:{quote.rpc_id}",
     )
     if quote.account_credits is not None and quote.account_credits < quote.total_credits:
-        raise ConfigurationError(
+        raise InsufficientCreditsError(
             f"Insufficient credits: {quote.operation} ({quote.wire_key}, qty={quote.quantity}) "
             f"requires {quote.total_credits} credits, account balance is {quote.account_credits}. "
-            "Nothing was submitted."
+            "Nothing was submitted.",
+            route=f"batchexecute:{quote.rpc_id}",
+            charged="no",
+            next_action="wait",
         )
 
 
@@ -624,7 +629,7 @@ async def _submit_poll_download_video(
                         status=reply.status_code,
                         route=f"batchexecute:{read_rpc}",
                         next_action="reconcile",
-                        remediation_hint=recoverable_clip_hint(poll_id),
+                        remediation=recoverable_clip_hint(poll_id),
                     )
                 return reply.text
 
@@ -653,7 +658,7 @@ async def _submit_poll_download_video(
             detail=f"{cause} on a {noun}",
             route=f"batchexecute:{rpc_id}",
             next_action="none" if isinstance(ended.outcome, NotSent) else "reconcile",
-            remediation_hint=None if isinstance(ended.outcome, NotSent) else _RECONCILE_HINT,
+            remediation=None if isinstance(ended.outcome, NotSent) else _RECONCILE_HINT,
         ) from ended
     return record, local_path
 
@@ -1626,12 +1631,14 @@ async def _execute_extend_segments(
         except Exception as exc:
             if not completed:
                 raise
-            partial_error = f"Segment {idx}/{total_segments} failed: {exc}"
+            partial_error = (
+                f"Segment {idx}/{total_segments} failed: {_lumen_wire.redact_error_text(str(exc))}"
+            )
             log.warning(
                 "lumen.video.extend_chain_partial",
                 completed=len(completed),
                 requested=total_segments,
-                error=str(exc)[:160],
+                error=_lumen_wire.redact_error_text(str(exc))[:160],
             )
             break
 

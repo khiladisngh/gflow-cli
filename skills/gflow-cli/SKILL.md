@@ -96,6 +96,10 @@ gflow data media MEDIA_ID --json                        # original and submitted
 gflow download MEDIA_ID --out DIR                         # gflow data download (video)
 gflow generations purge --dry-run                          # preview gflow data prune
 
+# Flow Agent-first recipe (recommended on flow.google.com for 0-credit stills & surgical edits; avoids direct ogiZ0b WAF Exit 10):
+gflow agent batch --project ID --file manifest.json --model nano3 --out DIR --report report.json
+gflow agent say "Edit {ref1} in place: ..." --project ID --ref <base_uuid> --download DIR
+
 # Image generation (Imagen / Nano Banana)
 gflow image upload <path> [--project ID] [--json]         # → media id (both Flow hosts)
 # This is our modification. (This is made by Lumen.)

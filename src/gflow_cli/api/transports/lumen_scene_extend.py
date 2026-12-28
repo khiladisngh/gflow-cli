@@ -99,20 +99,16 @@ def validate_extend_cumulative_duration(
         if allow_over_cap is not None
         else os.environ.get("GFLOW_CLI_ALLOW_EXTEND_OVER_40S", "").strip() == "1"
     )
-    if (
-        not is_in_place
-        or override
-        or source_duration_s is None
-        or source_duration_s <= 0
-        or segment_duration_s is None
-        or segment_duration_s <= 0
-    ):
+    if not is_in_place or override or segment_duration_s is None or segment_duration_s <= 0:
         return
-    projected = source_duration_s + float(segment_duration_s * max(1, segment_count))
+    base_duration_s = (
+        source_duration_s if (source_duration_s is not None and source_duration_s > 0) else 0.0
+    )
+    projected = base_duration_s + float(segment_duration_s * max(1, segment_count))
     if projected > MAX_OMNI_EXTEND_CUMULATIVE_S + 0.5:
         msg = (
             f"Omni 1.2 in-place extend caps at {MAX_OMNI_EXTEND_CUMULATIVE_S:.0f}s cumulative "
-            f"(source {source_duration_s:.1f}s + {segment_count}x{segment_duration_s}s = "
+            f"(source {base_duration_s:.1f}s + {segment_count}x{segment_duration_s}s = "
             f"{projected:.1f}s). Past 40s Flow caps MP4 output at ~41s and silently overwrites "
             "middle frames. Save the last frame and start a second clip in the same Flow Scene "
             "instead (or set GFLOW_CLI_ALLOW_EXTEND_OVER_40S=1 to override)."

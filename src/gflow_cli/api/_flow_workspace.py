@@ -97,7 +97,7 @@ def require_labs_instructions(client: Any, *, route: str = "projectInitialData")
                 "it knows need a labs.google session, which such an account does not have "
                 "(the projectInitialData read answers 404; the agentInfo write needs its token)."
             ),
-            remediation_hint=(
+            remediation=(
                 "Put the guidance in the prompt text instead; in a movie manifest or an "
                 "`instructions apply` file, remove the instruction cards."
             ),
@@ -440,7 +440,7 @@ class WorkspaceSurface(FlowSession):
             # Replaying a standalone rename sets the same title on the same project.
             closed = BrowserSessionClosedError(
                 f"The browser closed while renaming project {project_id}.",
-                remediation_hint="Re-run the command: renaming again sets the same title.",
+                remediation="Re-run the command: renaming again sets the same title.",
                 charged="no",
                 retryable=True,
             )

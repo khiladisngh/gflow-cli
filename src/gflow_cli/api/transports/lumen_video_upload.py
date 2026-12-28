@@ -49,11 +49,13 @@ from gflow_cli.api import flow_wire
 from gflow_cli.api._retry import parse_retry_after
 from gflow_cli.api.client import FlowApiClient
 from gflow_cli.api.flow_wire import WireFallbackReason, WireReadUnavailable
-from gflow_cli.api.transports import lumen_media
+from gflow_cli.api.refusal import unusual_activity_refusal
+from gflow_cli.api.transports import _lumen_wire, lumen_media
 from gflow_cli.api.transports._lumen_video_wire import parse_video_metadata_from_row
 from gflow_cli.api.transports._mc_common import UUID_RE
 from gflow_cli.api.transports._mc_upload_consent import upload_terms_remediation
 from gflow_cli.api.transports._mc_upload_video import video_upload_timeout_s
+from gflow_cli.api.transports.batchexecute import UNUSUAL_ACTIVITY_REASON
 from gflow_cli.config import Settings, get_settings
 from gflow_cli.errors import (
     AuthExpiredError,
@@ -62,6 +64,7 @@ from gflow_cli.errors import (
     MediaUploadRejectedError,
     NetworkError,
     RateLimitError,
+    UploadConsentRequiredError,
     WireFormatError,
 )
 
@@ -444,12 +447,22 @@ def _raise_auth_or_redirect(status: int, *, direct: bool) -> None:
         )
 
 
+def _is_waf_upload_refusal(body: str) -> bool:
+    if not body:
+        return False
+    if UNUSUAL_ACTIVITY_REASON in body:
+        return True
+    low = body.lower()
+    return any(marker in low for marker in ("unusual activity", "recaptcha", "captcha"))
+
+
 def _check_upload_status(
     status: int,
     *,
     headers: Mapping[str, str] | None,
     direct: bool,
     profile_dir: Path,
+    body: str = "",
 ) -> None:
     if status == 200:
         return
@@ -475,16 +488,25 @@ def _check_upload_status(
             detail="Flow rejected video upload (HTTP 413: payload too large)",
             status=413,
             route=VIDEO_UPLOAD_ROUTE,
-            remediation_hint=(
+            remediation=(
                 "Trim or re-encode the video to a smaller file size and re-run. Nothing was spent."
             ),
         )
     if status == 403:
-        raise MediaUploadRejectedError(
+        if _is_waf_upload_refusal(body):
+            snippet = _lumen_wire.redact_error_text(body)[:200]
+            detail = "Flow video upload refused (HTTP 403)" + (f": {snippet}" if snippet else "")
+            raise unusual_activity_refusal(
+                detail,
+                route=VIDEO_UPLOAD_ROUTE,
+                charged="no",
+                next_action="wait",
+            )
+        raise UploadConsentRequiredError(
             detail="Flow rejected video upload (HTTP 403 Forbidden)",
             status=403,
             route=VIDEO_UPLOAD_ROUTE,
-            remediation_hint=upload_terms_remediation("video"),
+            remediation=upload_terms_remediation("video"),
         )
     _raise_auth_or_redirect(status, direct=direct)
     raise MediaUploadRejectedError(
@@ -601,7 +623,7 @@ async def _wait_for_video_ingest(
                     f"(ingest status code={code})"
                 ),
                 route=VIDEO_UPLOAD_ROUTE,
-                remediation_hint=(
+                remediation=(
                     "Re-encode the clip as standard H.264/AAC MP4 and try again. Nothing was spent."
                 ),
             )
@@ -629,6 +651,7 @@ async def _direct_scotty_upload(
     ingest_poll_s: float,
     chunk_bytes: int,
     http_transport: httpx.AsyncBaseTransport | None,
+    resume_state: dict[str, Any] | None = None,
 ) -> UploadedRemoteVideo:
     base_headers = await lumen_media._direct_headers(profile_dir, settings=settings)
     timeout_s = video_upload_timeout_s(validated.size_bytes)
@@ -663,12 +686,19 @@ async def _direct_scotty_upload(
             raise WireReadUnavailable(WireFallbackReason.NETWORK) from None
 
         _check_upload_status(
-            r_start.status_code, headers=r_start.headers, direct=True, profile_dir=profile_dir
+            r_start.status_code,
+            headers=r_start.headers,
+            direct=True,
+            profile_dir=profile_dir,
+            body=r_start.text,
         )
         upload_url = _validate_upload_url(r_start.headers.get("x-goog-upload-url"))
         step = _aligned_chunk_size(
             r_start.headers.get("x-goog-upload-chunk-granularity"), default_bytes=chunk_bytes
         )
+        if resume_state is not None:
+            resume_state["upload_url"] = upload_url
+            resume_state["step"] = step
         final_text = await _direct_stream_chunks(
             http,
             upload_url,
@@ -676,6 +706,7 @@ async def _direct_scotty_upload(
             validated=validated,
             step=step,
             profile_dir=profile_dir,
+            resume_state=resume_state,
         )
         parsed = parse_video_upload_response(
             final_text,
@@ -720,6 +751,75 @@ async def _direct_scotty_upload(
     )
 
 
+def _parse_received_offset(headers: Mapping[str, str] | None, *, size_bytes: int) -> int | None:
+    if not headers:
+        return None
+    raw = _header_ci(headers, "x-goog-upload-size-received")
+    if raw is None or not raw.strip().isdigit():
+        return None
+    val = int(raw.strip())
+    return val if 0 <= val <= size_bytes else None
+
+
+async def _direct_query_upload_state(
+    http: httpx.AsyncClient,
+    upload_url: str,
+    *,
+    common: dict[str, str],
+    size_bytes: int,
+    profile_dir: Path,
+) -> tuple[str, int | None, str]:
+    try:
+        q_resp = await http.post(
+            upload_url,
+            headers={**common, "x-goog-upload-command": "query", "content-length": "0"},
+            content=b"",
+        )
+    except (TimeoutError, httpx.TransportError):
+        raise WireReadUnavailable(WireFallbackReason.NETWORK) from None
+    _check_upload_status(
+        q_resp.status_code,
+        headers=q_resp.headers,
+        direct=True,
+        profile_dir=profile_dir,
+        body=q_resp.text,
+    )
+    status_hdr = (q_resp.headers.get("x-goog-upload-status") or "").lower()
+    if status_hdr == "final":
+        return "final", size_bytes, q_resp.text
+    received = _parse_received_offset(q_resp.headers, size_bytes=size_bytes)
+    return status_hdr or "active", received, ""
+
+
+async def _resume_or_fail_direct_chunk(
+    http: httpx.AsyncClient,
+    upload_url: str,
+    *,
+    common: dict[str, str],
+    size_bytes: int,
+    offset: int,
+    resume_attempts: int,
+    profile_dir: Path,
+    resume_state: dict[str, Any] | None,
+) -> tuple[int | None, str | None]:
+    if resume_attempts >= 2:
+        if resume_state is not None:
+            resume_state["offset"] = offset
+        raise WireReadUnavailable(WireFallbackReason.NETWORK)
+    q_status, received, q_text = await _direct_query_upload_state(
+        http, upload_url, common=common, size_bytes=size_bytes, profile_dir=profile_dir
+    )
+    if q_status == "final":
+        return None, q_text
+    if received is not None and received >= offset:
+        if resume_state is not None:
+            resume_state["offset"] = received
+        return received, None
+    if resume_state is not None:
+        resume_state["offset"] = offset
+    raise WireReadUnavailable(WireFallbackReason.NETWORK)
+
+
 async def _direct_stream_chunks(
     http: httpx.AsyncClient,
     upload_url: str,
@@ -728,8 +828,10 @@ async def _direct_stream_chunks(
     validated: ValidatedVideoFile,
     step: int,
     profile_dir: Path,
+    resume_state: dict[str, Any] | None = None,
 ) -> str:
     offset = 0
+    resume_attempts = 0
     while offset < validated.size_bytes:
         length = min(step, validated.size_bytes - offset)
         is_final = offset + length >= validated.size_bytes
@@ -747,14 +849,31 @@ async def _direct_stream_chunks(
                 content=_stream_file_slice(validated.path, offset, length),
             )
         except (TimeoutError, httpx.TransportError):
-            raise WireReadUnavailable(WireFallbackReason.NETWORK) from None
+            new_offset, final_text = await _resume_or_fail_direct_chunk(
+                http,
+                upload_url,
+                common=common,
+                size_bytes=validated.size_bytes,
+                offset=offset,
+                resume_attempts=resume_attempts,
+                profile_dir=profile_dir,
+                resume_state=resume_state,
+            )
+            if final_text is not None:
+                return final_text
+            assert new_offset is not None
+            offset = new_offset
+            resume_attempts += 1
+            continue
         _check_upload_status(
-            resp.status_code, headers=resp.headers, direct=True, profile_dir=profile_dir
+            resp.status_code,
+            headers=resp.headers,
+            direct=True,
+            profile_dir=profile_dir,
+            body=resp.text,
         )
-        if is_final:
-            return resp.text
         status_hdr = (resp.headers.get("x-goog-upload-status") or "").lower()
-        if status_hdr == "final":
+        if is_final or status_hdr == "final":
             return resp.text
         if status_hdr and status_hdr != "active":
             raise MediaUploadRejectedError(
@@ -763,6 +882,8 @@ async def _direct_stream_chunks(
                 route=VIDEO_UPLOAD_ROUTE,
             )
         offset += length
+        if resume_state is not None:
+            resume_state["offset"] = offset
     raise MediaUploadRejectedError(
         detail="Flow video upload stream ended without a finalize response",
         route=VIDEO_UPLOAD_ROUTE,
@@ -784,6 +905,7 @@ async def _page_scotty_upload(
     ingest_timeout_s: float,
     ingest_poll_s: float,
     chunk_bytes: int,
+    resume_state: dict[str, Any] | None = None,
 ) -> UploadedRemoteVideo:
     source_path = f"/project/{project_id}"
     at_token, _, _ = await lumen_media._page_tokens(page, source_path)
@@ -794,37 +916,67 @@ async def _page_scotty_upload(
         xsrf_token=at_token,
         filename=validated.path.name,
     )
-    start_url = VIDEO_UPLOAD_URL_TEMPLATE.format(project_id=project_id)
-    r_start = await page.request.post(
-        start_url,
-        headers={
-            **common,
-            "x-goog-upload-protocol": "resumable",
-            "x-goog-upload-command": "start",
-            "x-goog-upload-header-content-length": str(validated.size_bytes),
-            "x-goog-upload-header-content-type": validated.mime_type,
-        },
-        data=b"",
-        max_redirects=0,
-        timeout=timeout_ms,
-    )
-    _check_upload_status(
-        r_start.status, headers=r_start.headers, direct=False, profile_dir=profile_dir
-    )
-    upload_url = _validate_upload_url(_header_ci(r_start.headers, "x-goog-upload-url"))
-    step = _aligned_chunk_size(
-        _header_ci(r_start.headers, "x-goog-upload-chunk-granularity"),
-        default_bytes=chunk_bytes,
-    )
-    final_text = await _page_stream_chunks(
-        page,
-        upload_url,
-        common=common,
-        validated=validated,
-        step=step,
-        timeout_ms=timeout_ms,
-        profile_dir=profile_dir,
-    )
+    upload_url = ""
+    step = chunk_bytes
+    start_offset = 0
+    final_text: str | None = None
+    if resume_state and resume_state.get("upload_url"):
+        candidate_url = str(resume_state["upload_url"])
+        q_resp = await page.request.post(
+            candidate_url,
+            headers={**common, "x-goog-upload-command": "query", "content-length": "0"},
+            data=b"",
+            max_redirects=0,
+            timeout=timeout_ms,
+        )
+        if q_resp.status == 200:
+            q_status = (_header_ci(q_resp.headers, "x-goog-upload-status") or "").lower()
+            if q_status == "final":
+                final_text = await q_resp.text()
+            else:
+                received = _parse_received_offset(q_resp.headers, size_bytes=validated.size_bytes)
+                if received is not None and received > 0:
+                    upload_url = candidate_url
+                    step = int(resume_state.get("step") or chunk_bytes)
+                    start_offset = received
+    if final_text is None and not upload_url:
+        start_url = VIDEO_UPLOAD_URL_TEMPLATE.format(project_id=project_id)
+        r_start = await page.request.post(
+            start_url,
+            headers={
+                **common,
+                "x-goog-upload-protocol": "resumable",
+                "x-goog-upload-command": "start",
+                "x-goog-upload-header-content-length": str(validated.size_bytes),
+                "x-goog-upload-header-content-type": validated.mime_type,
+            },
+            data=b"",
+            max_redirects=0,
+            timeout=timeout_ms,
+        )
+        _check_upload_status(
+            r_start.status,
+            headers=r_start.headers,
+            direct=False,
+            profile_dir=profile_dir,
+            body=await r_start.text(),
+        )
+        upload_url = _validate_upload_url(_header_ci(r_start.headers, "x-goog-upload-url"))
+        step = _aligned_chunk_size(
+            _header_ci(r_start.headers, "x-goog-upload-chunk-granularity"),
+            default_bytes=chunk_bytes,
+        )
+    if final_text is None:
+        final_text = await _page_stream_chunks(
+            page,
+            upload_url,
+            common=common,
+            validated=validated,
+            step=step,
+            timeout_ms=timeout_ms,
+            profile_dir=profile_dir,
+            start_offset=start_offset,
+        )
     parsed = parse_video_upload_response(
         final_text,
         project_id=project_id,
@@ -875,8 +1027,9 @@ async def _page_stream_chunks(
     step: int,
     timeout_ms: int,
     profile_dir: Path,
+    start_offset: int = 0,
 ) -> str:
-    offset = 0
+    offset = start_offset
     while offset < validated.size_bytes:
         length = min(step, validated.size_bytes - offset)
         is_final = offset + length >= validated.size_bytes
@@ -894,7 +1047,11 @@ async def _page_stream_chunks(
             timeout=timeout_ms,
         )
         _check_upload_status(
-            resp.status, headers=resp.headers, direct=False, profile_dir=profile_dir
+            resp.status,
+            headers=resp.headers,
+            direct=False,
+            profile_dir=profile_dir,
+            body=await resp.text(),
         )
         if is_final:
             return await resp.text()
@@ -929,6 +1086,7 @@ async def _upload_via_open_client(
     ingest_timeout_s: float,
     ingest_poll_s: float,
     page_chunk_bytes: int,
+    resume_state: dict[str, Any] | None = None,
 ) -> UploadedRemoteVideo:
     page = await client._checkout_page()  # noqa: SLF001
     try:
@@ -941,6 +1099,7 @@ async def _upload_via_open_client(
             ingest_timeout_s=ingest_timeout_s,
             ingest_poll_s=ingest_poll_s,
             chunk_bytes=page_chunk_bytes,
+            resume_state=resume_state,
         )
     finally:
         client._checkin_page(page)  # noqa: SLF001
@@ -983,6 +1142,7 @@ async def upload_remote_video(
                     page_chunk_bytes=page_chunk_bytes,
                 )
 
+    resume_state: dict[str, Any] = {}
     try:
         return await _direct_scotty_upload(
             profile_dir,
@@ -994,6 +1154,7 @@ async def upload_remote_video(
             ingest_poll_s=ingest_poll_s,
             chunk_bytes=wire_chunk_bytes,
             http_transport=http_transport,
+            resume_state=resume_state,
         )
     except WireReadUnavailable as exc:
         log.info("lumen.video_upload.wire_fallback", reason=exc.reason.value)
@@ -1008,6 +1169,7 @@ async def upload_remote_video(
             ingest_timeout_s=ingest_timeout_s,
             ingest_poll_s=ingest_poll_s,
             page_chunk_bytes=page_chunk_bytes,
+            resume_state=resume_state or None,
         )
 
 

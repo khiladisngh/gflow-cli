@@ -40,7 +40,7 @@ from gflow_cli.api.image import (
     ThinkingLevel,
 )
 from gflow_cli.api.submit_policy import DirectAttemptEnded, Indeterminate
-from gflow_cli.api.transports import lumen_characters, lumen_media
+from gflow_cli.api.transports import _lumen_wire, lumen_characters, lumen_media
 from gflow_cli.api.transports._lumen_image_wire import (
     GENERATE_IMAGE_RPC,
     TRANSFORM_IMAGE_RPC,
@@ -82,7 +82,6 @@ from gflow_cli.errors import (
     ConfigurationError,
     FlowApiError,
     GFlowError,
-    MediaDownloadError,
     NetworkError,
     WireFormatError,
 )
@@ -524,23 +523,19 @@ async def _fetch_remote_image_bytes(
             target_label=f"Media {media_id!r}",
         )
         target = lumen_media.parse_get_media_response(raw)
-        if not _is_allowed_download_host(target.download_url):
-            raise WireFormatError(
-                detail="Refused unexpected image download host",
-                route=f"batchexecute:{lumen_media.GET_MEDIA_RPC}",
-            )
-        resp = await client.get(target.download_url, headers={"user-agent": headers["user-agent"]})
-        if resp.status_code != 200:
-            raise MediaDownloadError(
-                media_id=media_id,
-                detail=f"HTTP {resp.status_code} downloading source image {media_id}",
-                route="flow-content.google",
-                charged="no",
-            )
-        lumen_media._verify_download_bytes(  # noqa: SLF001
-            resp.content, target=target, content_type=resp.headers.get("content-type")
+        data, content_type = await _lumen_wire.fetch_signed_direct(
+            client,
+            target.download_url,
+            user_agent=headers["user-agent"],
+            media_id=media_id,
+            route="flow-content.google",
+            item="source image",
+            charged="no",
         )
-        return resp.content
+        lumen_media._verify_download_bytes(  # noqa: SLF001
+            data, target=target, content_type=content_type
+        )
+        return data
 
     async def _page(page: Any) -> bytes:
         raw = await lumen_media._page_rpc(  # noqa: SLF001
@@ -551,22 +546,16 @@ async def _fetch_remote_image_bytes(
             target_label=f"Media {media_id!r}",
         )
         target = lumen_media.parse_get_media_response(raw)
-        if not _is_allowed_download_host(target.download_url):
-            raise WireFormatError(
-                detail="Refused unexpected image download host",
-                route=f"batchexecute:{lumen_media.GET_MEDIA_RPC}",
-            )
-        resp = await page.request.get(target.download_url)
-        if resp.status != 200:
-            raise MediaDownloadError(
-                media_id=media_id,
-                detail=f"HTTP {resp.status} downloading source image {media_id}",
-                route="flow-content.google",
-                charged="no",
-            )
-        body = await resp.body()
+        body, content_type = await _lumen_wire.fetch_signed_page(
+            page,
+            target.download_url,
+            media_id=media_id,
+            route="flow-content.google",
+            item="source image",
+            charged="no",
+        )
         lumen_media._verify_download_bytes(  # noqa: SLF001
-            body, target=target, content_type=resp.headers.get("content-type")
+            body, target=target, content_type=content_type
         )
         return body
 
@@ -1445,7 +1434,9 @@ async def edit_image(
             aspect=request.aspect.value if request.aspect is not None else "original",
             images=items,
             charged=(
-                "no" if request.model in (Model.NARWHAL, Model.BELUGA_THINKING_MED) else "yes"
+                "no"
+                if request.model in (Model.NARWHAL, Model.HARBOR_SEAL, Model.BELUGA_THINKING_MED)
+                else "yes"
             ),
         )
 

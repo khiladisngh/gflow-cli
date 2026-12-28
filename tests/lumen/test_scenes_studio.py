@@ -76,6 +76,7 @@ from gflow_cli.errors import (
     ConfigurationError,
     CreditCapExceededError,
     FlowApiError,
+    InsufficientCreditsError,
     SceneConcatError,
     WireFormatError,
 )
@@ -1019,7 +1020,7 @@ async def test_export_remote_scene_720p_direct_and_concat_and_guards(
         )
 
     # Insufficient balance guard (balance 26 < 50) also blocks BEFORE FlowApiClient launch!
-    with pytest.raises(ConfigurationError, match="Insufficient credits"):
+    with pytest.raises(InsufficientCreditsError, match="Insufficient credits"):
         await lumen_scenes.export_remote_scene(
             tmp_path, _SID_1, _PID, resolution="4k", max_credits=100, dry_run=False
         )

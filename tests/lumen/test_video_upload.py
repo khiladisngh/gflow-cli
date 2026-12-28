@@ -433,9 +433,7 @@ async def test_direct_scotty_error_statuses_do_not_fallback(
     if status_code == 403:
         from gflow_cli.api.transports._mc_upload_consent import upload_terms_remediation
 
-        assert (getattr(caught.value, "remediation_hint", "") or "") == upload_terms_remediation(
-            "video"
-        )
+        assert (getattr(caught.value, "remediation", "") or "") == upload_terms_remediation("video")
     if status_code == 429:
         assert getattr(caught.value, "retry_after", None) == 15.0
 

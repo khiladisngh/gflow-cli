@@ -33,7 +33,7 @@ from gflow_cli.api.transports._lumen_video_wire import (
     raise_if_refusal_frame,
 )
 from gflow_cli.api.transports._mc_refusal import _submit_refusal
-from gflow_cli.api.transports._ui_common import _is_allowed_download_host
+from gflow_cli.api.transports._ui_common import download_refusal, refused_download
 from gflow_cli.api.transports.batchexecute import (
     GenerationRecord,
     generation_record,
@@ -50,10 +50,13 @@ from gflow_cli.errors import (
     ContentPolicyError,
     GFlowError,
     MediaDownloadError,
+    ModelAccessDeniedError,
+    ModelQuotaReachedError,
     NetworkError,
     TransportTimeoutError,
     WireFormatError,
 )
+from gflow_cli.redaction import download_host
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
@@ -105,7 +108,8 @@ class _LumenVideoSubmitAttempt:
     ) -> None:
         if not self.sent or not isinstance(exc, Exception):
             return
-        if isinstance(exc, ContentPolicyError):
+        if isinstance(exc, (ContentPolicyError, ModelQuotaReachedError, ModelAccessDeniedError)):
+            flow_wire.forget_tokens(self._profile_dir)
             return
         if isinstance(exc, DirectAttemptEnded) and not isinstance(exc.outcome, NotSent):
             self._name_accepted(exc.error)
@@ -124,7 +128,7 @@ class _LumenVideoSubmitAttempt:
             status=outcome.status,
             route=f"batchexecute:{self.rpc_id}",
             next_action="reconcile",
-            remediation_hint=_RECONCILE_HINT,
+            remediation=_RECONCILE_HINT,
         )
         self._name_accepted(err)
         raise DirectAttemptEnded(outcome, error=err) from exc
@@ -164,7 +168,7 @@ class _LumenVideoSubmitAttempt:
                 status=outcome.status if isinstance(outcome, Indeterminate) else None,
                 route=f"batchexecute:{rpcid}",
                 next_action="reconcile",
-                remediation_hint=_RECONCILE_HINT,
+                remediation=_RECONCILE_HINT,
             ),
         )
 
@@ -227,6 +231,11 @@ async def _poll_jwpduf(
             text = await read(POLL_VIDEO_RPC, [None, None, [[record_id]]])
         except Exception as exc:
             if not _is_transient_poll_error(exc) or time.monotonic() >= deadline:
+                if isinstance(exc, NetworkError):
+                    exc.charged = "maybe"
+                    exc.next_action = "reconcile"
+                    exc.retryable = False
+                    exc.completed_media_ids = [record_id]
                 raise
             log.warning("lumen.video.poll_retry", record_id=record_id, error=_first_line(exc))
             await asyncio.sleep(min(interval_s, max(0.0, deadline - time.monotonic())))
@@ -240,7 +249,7 @@ async def _poll_jwpduf(
                 detail=f"video {record_id} did not finish after {timeout_s:.0f}s of jwpduf",
                 route=f"batchexecute:{POLL_VIDEO_RPC}",
                 next_action="reconcile",
-                remediation_hint=recoverable_clip_hint(record_id),
+                remediation=recoverable_clip_hint(record_id),
             )
         await asyncio.sleep(min(interval_s, max(0.0, deadline - time.monotonic())))
 
@@ -254,29 +263,55 @@ async def _fetch_verified_mp4(
     raise_if_refusal_frame(text, "as29s", f"the download read for {record.workflow_id}")
     url = original_video_url(text, record.workflow_id)
     if url is None:
-        raise WireFormatError(
+        err = WireFormatError(
             detail=f"as29s named no original mp4 for {record.workflow_id}",
             route="batchexecute:as29s",
             remediation_hint=recoverable_clip_hint(record.workflow_id),
+            charged="yes",
+            next_action="reconcile",
         )
-    if not _is_allowed_download_host(url):
-        raise MediaDownloadError(
-            detail="as29s video URL host is outside Google's media allowlist",
+        err.completed_media_ids = [record.workflow_id]
+        raise err
+    reason = download_refusal(url)
+    if reason is not None:
+        refused = refused_download(
+            url,
+            detail=f"as29s video URL host {download_host(url)!r} is outside Google's allowlist",
             route="batchexecute:as29s",
-            remediation_hint=recoverable_clip_hint(record.workflow_id),
+            item="video",
+            media_id=record.workflow_id,
+            charged="yes",
+            reason=reason,
         )
+        refused.next_action = "reconcile"
+        refused.retryable = False
+        refused.completed_media_ids = [record.workflow_id]
+        raise refused
     reply = await client.get(url, timeout=_DOWNLOAD_TIMEOUT_S)
     if reply.status_code != 200:
-        raise MediaDownloadError(
+        dl_err = MediaDownloadError(
+            media_id=record.workflow_id,
             detail=f"video CDN download returned HTTP {reply.status_code}",
             status=reply.status_code,
             route="batchexecute:as29s",
-            remediation_hint=recoverable_clip_hint(record.workflow_id),
+            remediation=recoverable_clip_hint(record.workflow_id),
+            charged="yes",
+            next_action="reconcile",
+            retryable=False,
         )
+        dl_err.completed_media_ids = [record.workflow_id]
+        raise dl_err
     expected = existing_record(text, "as29s", record.workflow_id)
     expected_size = expected.size_bytes if expected is not None and expected.size_bytes else None
     data = reply.content
-    _verify(data, expected=expected_size or record.size_bytes, media_id=record.workflow_id)
+    try:
+        _verify(data, expected=expected_size or record.size_bytes, media_id=record.workflow_id)
+    except (MediaDownloadError, WireFormatError) as exc:
+        exc.charged = "yes"
+        exc.next_action = "reconcile"
+        exc.retryable = False
+        exc.completed_media_ids = [record.workflow_id]
+        raise
     return data
 
 
