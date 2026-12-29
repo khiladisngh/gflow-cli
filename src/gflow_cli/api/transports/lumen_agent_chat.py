@@ -1911,6 +1911,7 @@ async def _say_with_open_client(
     classified_refs: Sequence[tuple[str, str | Path]],
     settings: Settings,
     active_page: Page | None = None,
+    download_outputs: bool = True,
 ) -> AgentSayResult:
     uploaded_by_pos, uploaded_media_ids = await _upload_local_refs(
         client, request.project_id, classified_refs
@@ -1934,6 +1935,8 @@ async def _say_with_open_client(
         )
         if owns_page:
             client._checkin_page(page)  # noqa: SLF001  # pyright: ignore[reportPrivateUsage]
+    if not download_outputs:
+        return result
     return await _run_download_for_result(profile_dir, request, result, settings=settings)
 
 
@@ -1961,6 +1964,8 @@ async def say_agent(
     resolved_settings = settings or get_settings()
 
     if active_client is not None:
+        # Caller holds FlowApiClient's ProfileLease; return undownloaded so caller
+        # downloads after closing the client (avoids nested exit-11 ProfileLease lock).
         return await _say_with_open_client(
             active_client,
             profile_dir,
@@ -1968,14 +1973,17 @@ async def say_agent(
             classified_refs=classified_refs,
             settings=resolved_settings,
             active_page=active_page,
+            download_outputs=False,
         )
 
     async with FlowApiClient(profile_dir=profile_dir, settings=resolved_settings) as client:
-        return await _say_with_open_client(
+        result = await _say_with_open_client(
             client,
             profile_dir,
             request,
             classified_refs=classified_refs,
             settings=resolved_settings,
             active_page=active_page,
+            download_outputs=False,
         )
+    return await _run_download_for_result(profile_dir, request, result, settings=resolved_settings)

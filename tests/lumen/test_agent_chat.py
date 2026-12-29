@@ -1096,3 +1096,87 @@ async def test_say_agent_explicit_approval_error_and_cancelled_statuses(
     assert lumen_agent_chat._resolve_turn_status(
         cancel_turn, permissions=(), refused_permission_ids=frozenset()
     ) == ("cancelled", ())
+
+
+# This is made by Lumen.
+@pytest.mark.asyncio
+async def test_say_agent_downloads_only_after_client_exit_releasing_profile_lease(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    empty = _make_zzl0ze()
+    after_wf = _make_zzl0ze(media=[(_MID_OUT, _WF_OUT, "Smoke", "image", False)])
+    page, _ = _make_fake_page(
+        zzl0ze_before=empty,
+        zzl0ze_after=after_wf,
+        wc_result={
+            "ok": True,
+            "timedOut": False,
+            "streamStatus": 200,
+            "fwdStatus": 200,
+            "turnId": "turn-dl-1",
+            "doneCode": 1,
+            "turnDone": True,
+            "creditsApproved": 0,
+            "refusedPermissionIds": [],
+            "permDecisions": [],
+            "events": [_make_event("e1", 1795900059, 10, ["Done.", False, 1])],
+        },
+        gn0bre_payload=[
+            [_TID_1, ["Done", [1795900050, 0], [1795900060, 0], None, 1]],
+            [[[[[["Draw a sphere"]]]], [], [_make_event("e1", 1795900059, 10, ["Done.", False, 1])], [], 2, "turn-dl-1"]],
+        ],
+    )
+    events: list[str] = []
+    client_open = False
+
+    class _FakeClient:
+        async def __aenter__(self) -> _FakeClient:
+            nonlocal client_open
+            client_open = True
+            events.append("enter")
+            return self
+
+        async def __aexit__(self, *_exc: object) -> None:
+            nonlocal client_open
+            client_open = False
+            events.append("exit")
+
+        async def _checkout_page(self) -> Any:
+            return page
+
+        def _checkin_page(self, _page: Any) -> None:
+            events.append("checkin")
+
+    dl_file = tmp_path / "dl" / "sphere.jpg"
+
+    async def _fake_download(
+        _profile_dir: Path, media_id: str, project_id: str, *, out: Path | None = None, settings: Settings | None = None
+    ) -> Any:
+        assert not client_open, "download_remote_media must NOT run while FlowApiClient holds ProfileLease"
+        assert media_id == _MID_OUT
+        assert project_id == _PID
+        assert out == tmp_path / "dl"
+        events.append("download")
+        dl_file.parent.mkdir(parents=True, exist_ok=True)
+        dl_file.write_bytes(b"img")
+        return MagicMock(path=dl_file)
+
+    monkeypatch.setattr(lumen_agent_chat, "FlowApiClient", lambda **_kw: _FakeClient())
+    monkeypatch.setattr(lumen_agent_chat, "_mint_chat_token", AsyncMock(return_value="rc-tok-dl"))
+    monkeypatch.setattr(lumen_agent_chat.lumen_media, "download_remote_media", _fake_download)
+
+    req = lumen_agent_chat.AgentSayRequest(
+        prompt="Draw a sphere", project_id=_PID, download_dir=tmp_path / "dl"
+    )
+    res = await lumen_agent_chat.say_agent(tmp_path / "prof", req, settings=Settings())
+    assert res.downloaded_paths == (dl_file,)
+    assert events == ["enter", "checkin", "exit", "download"]
+
+    # When caller already owns active_client, say_agent MUST NOT call download_remote_media inside the held lease.
+    events.clear()
+    active = _FakeClient()
+    res_active = await lumen_agent_chat.say_agent(
+        tmp_path / "prof", req, settings=Settings(), active_client=active  # type: ignore[arg-type]
+    )
+    assert res_active.downloaded_paths == ()
+    assert events == ["checkin"]
