@@ -882,6 +882,88 @@ async def test_say_agent_rejects_invalid_local_ref_before_launching_browser(
     client_ctor.assert_not_called()
 
 
+# This is made by Lumen.
+@pytest.mark.asyncio
+async def test_say_agent_clean_eof_without_turn_done_polls_gn0bre(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    assert (
+        lumen_agent_chat._raise_for_webchannel_failure(
+            {"ok": True, "fwdStatus": 200, "streamStatus": 200, "turnDone": False},
+            timeout_s=360.0,
+        )
+        is True
+    )
+    assert (
+        lumen_agent_chat._raise_for_webchannel_failure(
+            {"ok": True, "fwdStatus": 200, "streamStatus": 200, "turnDone": True},
+            timeout_s=360.0,
+        )
+        is False
+    )
+
+    before_raw = _make_zzl0ze()
+    gn0bre_done = [
+        [_TID_1, ["EOF Thread", [1795900000, 0], [1795900035, 0], None, 1]],
+        [
+            [
+                [[[["Generate 16 images"]]]],
+                [],
+                [_make_event("e1", 1795900100, 10, ["Done.", False, 1])],
+                None,
+                2,
+                "turn-eof-1",
+            ]
+        ],
+    ]
+    page, _captured = _make_fake_page(
+        zzl0ze_before=before_raw,
+        zzl0ze_after=before_raw,
+        wc_result={
+            "ok": True,
+            "timedOut": False,
+            "streamStatus": 200,
+            "fwdStatus": 200,
+            "turnId": "turn-eof-1",
+            "doneCode": None,
+            "turnDone": False,
+            "creditsApproved": 0,
+            "refusedPermissionIds": [],
+            "permDecisions": [],
+            "events": [],
+        },
+        gn0bre_payload=gn0bre_done,
+    )
+    fake_client = MagicMock()
+    fake_client.__aenter__ = AsyncMock(return_value=fake_client)
+    fake_client.__aexit__ = AsyncMock(return_value=None)
+    fake_client._checkout_page = AsyncMock(return_value=page)
+    fake_client._checkin_page = MagicMock()
+    monkeypatch.setattr(lumen_agent_chat, "FlowApiClient", lambda **_kw: fake_client)
+    monkeypatch.setattr(lumen_agent_chat, "_mint_chat_token", AsyncMock(return_value="rc-tok-eof"))
+
+    seen_kwargs: dict[str, float] = {}
+    orig_read = lumen_agent_chat._read_authoritative_turn
+
+    async def _spy_read(*args: Any, **kwargs: Any) -> Any:
+        seen_kwargs["settle_timeout_s"] = float(kwargs.get("settle_timeout_s", 0.0))
+        seen_kwargs["poll_s"] = float(kwargs.get("poll_s", 0.0))
+        return await orig_read(*args, **kwargs)
+
+    monkeypatch.setattr(lumen_agent_chat, "_read_authoritative_turn", _spy_read)
+
+    req = lumen_agent_chat.AgentSayRequest(
+        prompt="Generate 16 images",
+        project_id=_PID,
+        timeout_s=360.0,
+    )
+    res = await lumen_agent_chat.say_agent(tmp_path / "prof", req, settings=Settings())
+    assert res.status == "completed"
+    assert res.turn_id == "turn-eof-1"
+    assert seen_kwargs["settle_timeout_s"] > lumen_agent_chat._GN0BRE_SETTLE_TIMEOUT_S
+    assert seen_kwargs["poll_s"] == 3.0
+
+
 # ---------------------------------------------------------------------------
 # 5. CLI `gflow agent say` flags, output formats, and Windows cp1252 safety
 # ---------------------------------------------------------------------------

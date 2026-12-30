@@ -1400,7 +1400,7 @@ def _raise_for_webchannel_failure(raw: dict[str, Any], *, timeout_s: float) -> b
             next_action="reconcile",
             retryable=False,
         )
-    if raw.get("ok"):
+    if raw.get("ok") and raw.get("turnDone", True):
         return False
     fwd_sent = raw.get("fwdStatus") == 200
     status = int(raw.get("status") or raw.get("streamStatus") or raw.get("fwdStatus") or 0)
@@ -1495,6 +1495,7 @@ async def _read_authoritative_turn(
     expected_turn_number: int,
     expected_turn_id: str | None,
     settle_timeout_s: float = _GN0BRE_SETTLE_TIMEOUT_S,
+    poll_s: float = _GN0BRE_POLL_S,
 ) -> lumen_agent_threads.AgentTurn | None:
     source_path = f"/project/{project_id}"
     deadline = time.monotonic() + max(0.0, settle_timeout_s)
@@ -1519,7 +1520,7 @@ async def _read_authoritative_turn(
                 raise
         if time.monotonic() >= deadline:
             return best
-        await asyncio.sleep(_GN0BRE_POLL_S)
+        await asyncio.sleep(poll_s)
 
 
 def _select_turn(
@@ -1784,6 +1785,7 @@ async def _execute_turn_on_page(
         expected_turn_number=turn_number,
         expected_turn_id=stream_turn.turn_id,
         settle_timeout_s=settle_s,
+        poll_s=3.0 if dropped_stream else _GN0BRE_POLL_S,
     )
     final_turn = auth_turn or stream_turn
     if request.download_dir is not None and any(
