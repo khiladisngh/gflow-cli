@@ -277,6 +277,7 @@ async (cfg) => {
   let turnId = null;
   let doneCode = null;
   let turnDone = false;
+  let streamClosed = false;
   let streamStatus = 0;
   let streamError = null;
   let fwdStatus = 0;
@@ -314,7 +315,7 @@ async (cfg) => {
       const reader = getResp.body.getReader();
       const dec = new TextDecoder();
       let buf = '';
-      while (!turnDone) {
+      while (!turnDone && !streamClosed) {
         const { done, value } = await reader.read();
         if (done) break;
         buf += dec.decode(value, { stream: true });
@@ -335,7 +336,7 @@ async (cfg) => {
             if (!Array.isArray(body) || body.length === 0) continue;
             if (body[0] === 'noop') continue;
             if (body[0] === 'stop' || body[0] === 'close') {
-              turnDone = true;
+              streamClosed = true;
               break;
             }
             const turnResp = Array.isArray(body[0]) ? body[0] : body;
@@ -392,7 +393,7 @@ async (cfg) => {
               break;
             }
           }
-          if (turnDone) break;
+          if (turnDone || streamClosed) break;
         }
       }
     }
@@ -416,6 +417,7 @@ async (cfg) => {
     turnId,
     doneCode,
     turnDone,
+    streamClosed,
     creditsApproved,
     refusedPermissionIds,
     permDecisions,
@@ -1690,6 +1692,32 @@ async def _wait_for_async_outputs_ready(
                 raise
 
 
+def _collect_turn_media_ids(*turns: lumen_agent_threads.AgentTurn | None) -> list[str]:
+    ordered: list[str] = []
+    seen: set[str] = set()
+    for turn in turns:
+        if turn is None:
+            continue
+        for out in turn.outputs:
+            if out.media_id and out.media_id not in seen:
+                seen.add(out.media_id)
+                ordered.append(out.media_id)
+    return ordered
+
+
+def _attach_timeout_context(
+    exc: TransportTimeoutError,
+    *,
+    thread_id: str,
+    media_ids: Sequence[str],
+) -> TransportTimeoutError:
+    if thread_id and not exc.operation_id:
+        exc.operation_id = thread_id
+    if media_ids:
+        exc.completed_media_ids = list(media_ids)
+    return exc
+
+
 async def _execute_turn_on_page(
     page: Page,
     request: AgentSayRequest,
@@ -1770,10 +1798,18 @@ async def _execute_turn_on_page(
             },
         ),
     )
-    dropped_stream = _raise_for_webchannel_failure(wc_raw, timeout_s=request.timeout_s)
+    stream_timed_out = bool(wc_raw.get("timedOut"))
+    if stream_timed_out:
+        _raise_for_sm_refusals(wc_raw)
+        dropped_stream = True
+    else:
+        dropped_stream = _raise_for_webchannel_failure(wc_raw, timeout_s=request.timeout_s)
     elapsed_s = time.monotonic() - started_at
     remaining_s = max(0.0, request.timeout_s - elapsed_s)
-    settle_s = remaining_s if dropped_stream else _GN0BRE_SETTLE_TIMEOUT_S
+    if stream_timed_out:
+        settle_s = 8.0
+    else:
+        settle_s = remaining_s if dropped_stream else _GN0BRE_SETTLE_TIMEOUT_S
 
     stream_turn = _decode_stream_fallback_turn(
         request.project_id, thread_id, turn_number, user_message, wc_raw
@@ -1785,9 +1821,26 @@ async def _execute_turn_on_page(
         expected_turn_number=turn_number,
         expected_turn_id=stream_turn.turn_id,
         settle_timeout_s=settle_s,
-        poll_s=3.0 if dropped_stream else _GN0BRE_POLL_S,
+        poll_s=2.0 if stream_timed_out else (3.0 if dropped_stream else _GN0BRE_POLL_S),
     )
     final_turn = auth_turn or stream_turn
+    if stream_timed_out and final_turn.state not in (
+        "completed",
+        "error",
+        "cancelled",
+        "awaiting_input",
+    ):
+        raise _attach_timeout_context(
+            TransportTimeoutError(
+                detail=f"Flow Agent chat turn timed out after {request.timeout_s:.0f}s",
+                route="agent:webchannel",
+                charged="maybe",
+                next_action="reconcile",
+                retryable=False,
+            ),
+            thread_id=thread_id,
+            media_ids=_collect_turn_media_ids(auth_turn, stream_turn),
+        )
     if request.download_dir is not None and any(
         out.status in ("pending", "scheduled") or out.media_type == "video"
         for out in final_turn.outputs
@@ -1813,9 +1866,16 @@ async def _execute_turn_on_page(
     refused_list = cast("list[Any]", raw_refused) if isinstance(raw_refused, list) else []
     refused_ids = frozenset(pid for pid in refused_list if isinstance(pid, str))
     effective_perms = final_turn.permissions or stream_turn.permissions
-    status, pending_perms = _resolve_turn_status(
-        final_turn, permissions=effective_perms, refused_permission_ids=refused_ids
-    )
+    try:
+        status, pending_perms = _resolve_turn_status(
+            final_turn, permissions=effective_perms, refused_permission_ids=refused_ids
+        )
+    except TransportTimeoutError as exc:
+        raise _attach_timeout_context(
+            exc,
+            thread_id=thread_id,
+            media_ids=_collect_turn_media_ids(final_turn, stream_turn),
+        ) from exc
     credits_approved = int(wc_raw.get("creditsApproved") or 0)
 
     return AgentSayResult(

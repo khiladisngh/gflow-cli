@@ -1060,3 +1060,133 @@ def test_agent_batch_refuses_retired_image_models() -> None:
     single = [lumen_agent_batch.AgentBatchItem(id="one", prompt="Neon alley", model="nano-pro")]
     with pytest.raises(ConfigurationError, match="retired image model"):
         lumen_agent_batch.build_chunk_prompt(single)
+
+
+# This is made by Lumen.
+@pytest.mark.asyncio
+async def test_run_agent_batch_recovers_partial_on_timeout_and_cli_writes_report_exit_9(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from gflow_cli.errors import TransportTimeoutError
+
+    items = (
+        lumen_agent_batch.AgentBatchItem(id="s1", prompt="Red ceramic mug on oak table"),
+        lumen_agent_batch.AgentBatchItem(id="s2", prompt="Blue glass lantern in fresh snow"),
+    )
+    timeout_exc = TransportTimeoutError(
+        detail="Flow Agent chat turn timed out after 360s",
+        route="agent:webchannel",
+        charged="maybe",
+        next_action="reconcile",
+        operation_id=_TID_1,
+        retryable=False,
+    )
+    timeout_exc.completed_media_ids = [_MID_1]
+    monkeypatch.setattr(lumen_agent_chat, "say_agent", AsyncMock(side_effect=timeout_exc))
+    monkeypatch.setattr(
+        lumen_agent_threads,
+        "get_agent_thread_detail_direct",
+        AsyncMock(
+            return_value=lumen_agent_threads.AgentThreadDetail(
+                thread=lumen_agent_threads.AgentThreadSummary(
+                    thread_id=_TID_1, project_id=_PID, title="Batch", state="active"
+                ),
+                turns=(
+                    lumen_agent_threads.AgentTurn(
+                        turn_index=1,
+                        turn_id="turn-to-1",
+                        state="in_progress",
+                        outputs=(
+                            _out(_MID_1, workflow_id=_WF_1, prompt="Red ceramic mug on oak table"),
+                        ),
+                    ),
+                ),
+            )
+        ),
+    )
+
+    req = lumen_agent_batch.AgentBatchRequest(
+        project_id=_PID, items=items, mode="single-turn", chunk_size=4, timeout_s=360.0
+    )
+    res_partial = await lumen_agent_batch.run_agent_batch(
+        tmp_path, req, settings=_settings(tmp_path)
+    )
+    assert res_partial.timed_out is True
+    assert res_partial.status == "partial"
+    assert res_partial.thread_id == _TID_1
+    assert res_partial.items[0].status == "matched"
+    assert res_partial.items[0].media_id == _MID_1
+    assert res_partial.items[1].status == "failed"
+    assert "timed out" in (res_partial.items[1].error or "").lower()
+
+
+# This is made by Lumen.
+def test_cli_agent_batch_timeout_writes_report_and_exits_9(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from gflow_cli.errors import TransportTimeoutError
+
+    timeout_exc = TransportTimeoutError(
+        detail="Flow Agent chat turn timed out after 360s",
+        route="agent:webchannel",
+        charged="maybe",
+        next_action="reconcile",
+        operation_id=_TID_1,
+        retryable=False,
+    )
+    timeout_exc.completed_media_ids = [_MID_1]
+    # CLI exit 9 + atomic --report when timed_out=True and 0 matched
+    empty_to = lumen_agent_batch.AgentBatchResult(
+        status="failed",
+        project_id=_PID,
+        thread_id=_TID_2,
+        thread_ids=(_TID_2,),
+        mode_used="single-turn",
+        timed_out=True,
+        timeout_detail="Flow Agent chat turn timed out after 360s",
+        items=(
+            lumen_agent_batch.AgentBatchItemResult(
+                item_id="item-01",
+                prompt="Red mug",
+                status="failed",
+                thread_id=_TID_2,
+                error="Agent turn timed out after 360s",
+            ),
+        ),
+        summary=lumen_agent_batch.AgentBatchSummary(total=1, matched=0, failed=1),
+    )
+    monkeypatch.setattr(cli_agent_batch, "_resolve_profile", lambda _p: "gishantsngh")
+    monkeypatch.setattr(cli_agent_batch, "_make_provider_dir", lambda _p: tmp_path / "prof")
+    monkeypatch.setattr(lumen_agent_batch, "run_agent_batch", AsyncMock(return_value=empty_to))
+
+    report_path = tmp_path / "timeout.result.json"
+    runner = CliRunner()
+    res_cli = runner.invoke(
+        main,
+        [
+            "agent", "batch", "--project", _PID, "--prompt", "Red mug",
+            "--report", str(report_path), "--json",
+        ],
+    )
+    assert res_cli.exit_code == 9
+    assert report_path.is_file()
+    saved = json.loads(report_path.read_text(encoding="utf-8"))
+    assert saved["timed_out"] is True
+    assert saved["thread_id"] == _TID_2
+
+    # Fallback atomic --report when run_agent_batch raises GFlowError directly
+    monkeypatch.setattr(lumen_agent_batch, "run_agent_batch", AsyncMock(side_effect=timeout_exc))
+    fb_report = tmp_path / "fallback.result.json"
+    res_fb = runner.invoke(
+        main,
+        [
+            "agent", "batch", "--project", _PID, "--prompt", "Red mug",
+            "--report", str(fb_report), "--json",
+        ],
+    )
+    assert res_fb.exit_code == 9
+    assert fb_report.is_file()
+    fb = json.loads(fb_report.read_text(encoding="utf-8"))
+    assert fb["timed_out"] is True
+    assert fb["thread_id"] == _TID_1
+    assert fb["completed_media_ids"] == [_MID_1]

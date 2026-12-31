@@ -33,7 +33,7 @@ from gflow_cli.api.transports import (
 )
 from gflow_cli.api.video import is_media_uuid
 from gflow_cli.config import Settings, get_settings
-from gflow_cli.errors import ConfigurationError, FlowApiError
+from gflow_cli.errors import ConfigurationError, FlowApiError, TransportTimeoutError
 from gflow_cli.services import media_trash
 
 if TYPE_CHECKING:
@@ -289,6 +289,8 @@ class AgentBatchResult:
     trashed_unmatched_ids: tuple[str, ...] = ()
     pending_permissions: tuple[lumen_agent_threads.AgentPermissionRequest, ...] = ()
     credits_approved: int = 0
+    timed_out: bool = False
+    timeout_detail: str | None = None
     summary: AgentBatchSummary = field(default_factory=AgentBatchSummary)
 
     def to_dict(self) -> dict[str, Any]:
@@ -305,6 +307,8 @@ class AgentBatchResult:
             "trashed_unmatched_ids": list(self.trashed_unmatched_ids),
             "pending_permissions": [perm.to_dict() for perm in self.pending_permissions],
             "credits_approved": self.credits_approved,
+            "timed_out": self.timed_out,
+            "timeout_detail": _clean_opt(self.timeout_detail),
             "summary": self.summary.to_dict(),
         }
 
@@ -1438,12 +1442,14 @@ async def _recover_thread_stragglers(
     existing: tuple[lumen_agent_threads.AgentGeneratedOutput, ...],
     seen_media_ids: set[str],
     settings: Settings,
+    poll_delays: tuple[float, ...] | None = None,
 ) -> tuple[lumen_agent_threads.AgentGeneratedOutput, ...]:
     """Re-query ``GN0Bre`` directly when WebChannel closes before async images finish."""
+    delays = _STRAGGLER_POLL_DELAYS_S if poll_delays is None else poll_delays
     collected = list(existing)
-    if len(collected) >= expected_count or not _STRAGGLER_POLL_DELAYS_S:
+    if len(collected) >= expected_count or not delays:
         return tuple(collected)
-    for delay_s in _STRAGGLER_POLL_DELAYS_S:
+    for delay_s in delays:
         if delay_s > 0:
             await asyncio.sleep(delay_s)
         try:
@@ -1455,9 +1461,7 @@ async def _recover_thread_stragglers(
         added = _collect_turn_stragglers(
             detail, turn_id=turn_id, seen_media_ids=seen_media_ids, collected=collected
         )
-        if len(collected) >= expected_count or (
-            added == 0 and delay_s == _STRAGGLER_POLL_DELAYS_S[-1]
-        ):
+        if len(collected) >= expected_count or (added == 0 and delay_s == delays[-1]):
             break
     return tuple(collected)
 
@@ -1515,6 +1519,63 @@ def _validate_batch_request(request: AgentBatchRequest) -> ResolvedBatchMode:
         raise ConfigurationError(detail=str(exc)) from exc
 
 
+async def _handle_turn_timeout(
+    profile_dir: Path,
+    request: AgentBatchRequest,
+    chunk: Sequence[AgentBatchItem],
+    offset: int,
+    exc: TransportTimeoutError,
+    results: list[AgentBatchItemResult],
+    *,
+    active_thread_id: str | None,
+    thread_ids: list[str],
+    seen_media_ids: set[str],
+    settings: Settings,
+) -> tuple[str | None, list[lumen_agent_threads.AgentGeneratedOutput], str]:
+    timed_out_tid = (exc.operation_id or active_thread_id or "").strip()
+    if timed_out_tid and timed_out_tid not in thread_ids:
+        thread_ids.append(timed_out_tid)
+    recovered: tuple[lumen_agent_threads.AgentGeneratedOutput, ...] = ()
+    if request.recover_stragglers and timed_out_tid:
+        recovered = await _recover_thread_stragglers(
+            profile_dir,
+            request.project_id,
+            timed_out_tid,
+            turn_id=None,
+            expected_count=len(chunk),
+            existing=(),
+            seen_media_ids=seen_media_ids,
+            settings=settings,
+            poll_delays=(0.0,),
+        )
+    matched, failed_matched, unmatched = _match_chunk_with_failures(chunk, recovered)
+    timeout_msg = (
+        _clean_opt(exc.detail) or f"Flow Agent turn timed out after {request.timeout_s:.0f}s"
+    )
+    stub_res = lumen_agent_chat.AgentSayResult(
+        project_id=request.project_id,
+        thread_id=timed_out_tid,
+        turn_state="in_progress",
+        status="error",
+    )
+    _record_chunk_outcomes(chunk, offset, stub_res, matched, failed_matched, results)
+    for local_idx in range(len(chunk)):
+        global_idx = offset + local_idx
+        if results[global_idx].status == "failed" and not results[global_idx].media_id:
+            results[global_idx] = replace(
+                results[global_idx],
+                thread_id=timed_out_tid or None,
+                error=f"Agent turn timed out after {request.timeout_s:.0f}s: {timeout_msg}",
+            )
+    for rem_idx in range(offset + len(chunk), len(results)):
+        if results[rem_idx].status == "skipped":
+            results[rem_idx] = replace(
+                results[rem_idx],
+                error="Halted: prior turn timed out.",
+            )
+    return timed_out_tid or active_thread_id, list(unmatched), timeout_msg
+
+
 async def _execute_batch_turns(
     profile_dir: Path,
     request: AgentBatchRequest,
@@ -1532,6 +1593,8 @@ async def _execute_batch_turns(
     list[lumen_agent_threads.AgentGeneratedOutput],
     list[lumen_agent_threads.AgentPermissionRequest],
     int,
+    bool,
+    str | None,
 ]:
     unmatched_all: list[lumen_agent_threads.AgentGeneratedOutput] = []
     pending_perms: list[lumen_agent_threads.AgentPermissionRequest] = []
@@ -1540,6 +1603,8 @@ async def _execute_batch_turns(
     turn_ids: list[str] = []
     active_thread_id: str | None = request.thread_id
     credits_approved_total = 0
+    timed_out = False
+    timeout_detail: str | None = None
 
     for offset, chunk, prompt, refs, chars in turn_plan:
         remaining = max(0, request.max_credits - credits_approved_total)
@@ -1554,16 +1619,35 @@ async def _execute_batch_turns(
             max_credits=remaining if turn_approve else 0,
             timeout_s=request.timeout_s,
         )
-        if active_client is not None:
-            turn_res = await lumen_agent_chat.say_agent(
+        try:
+            if active_client is not None:
+                turn_res = await lumen_agent_chat.say_agent(
+                    profile_dir,
+                    say_req,
+                    settings=settings,
+                    active_client=active_client,
+                    active_page=active_page,
+                )
+            else:
+                turn_res = await lumen_agent_chat.say_agent(profile_dir, say_req, settings=settings)
+        except TransportTimeoutError as exc:
+            timed_out_tid, t_unmatched, timeout_detail = await _handle_turn_timeout(
                 profile_dir,
-                say_req,
+                request,
+                chunk,
+                offset,
+                exc,
+                results,
+                active_thread_id=active_thread_id,
+                thread_ids=thread_ids,
+                seen_media_ids=seen_media_ids,
                 settings=settings,
-                active_client=active_client,
-                active_page=active_page,
             )
-        else:
-            turn_res = await lumen_agent_chat.say_agent(profile_dir, say_req, settings=settings)
+            if not request.separate_threads:
+                active_thread_id = timed_out_tid
+            unmatched_all.extend(t_unmatched)
+            timed_out = True
+            break
         credits_approved_total += turn_res.credits_approved
         if turn_res.thread_id not in thread_ids:
             thread_ids.append(turn_res.thread_id)
@@ -1596,7 +1680,15 @@ async def _execute_batch_turns(
         if turn_res.status == "awaiting_approval":
             pending_perms.extend(turn_res.pending_permissions)
             break
-    return thread_ids, turn_ids, unmatched_all, pending_perms, credits_approved_total
+    return (
+        thread_ids,
+        turn_ids,
+        unmatched_all,
+        pending_perms,
+        credits_approved_total,
+        timed_out,
+        timeout_detail,
+    )
 
 
 # This is made by Lumen.
@@ -1631,6 +1723,8 @@ async def run_agent_batch(
                     unmatched_all,
                     pending_perms,
                     credits_approved_total,
+                    timed_out,
+                    timeout_detail,
                 ) = await _execute_batch_turns(
                     profile_dir,
                     request,
@@ -1649,6 +1743,8 @@ async def run_agent_batch(
             unmatched_all,
             pending_perms,
             credits_approved_total,
+            timed_out,
+            timeout_detail,
         ) = await _execute_batch_turns(
             profile_dir,
             request,
@@ -1679,5 +1775,7 @@ async def run_agent_batch(
         trashed_unmatched_ids=trashed_ids,
         pending_permissions=tuple(pending_perms),
         credits_approved=credits_approved_total,
+        timed_out=timed_out,
+        timeout_detail=timeout_detail,
         summary=summary,
     )

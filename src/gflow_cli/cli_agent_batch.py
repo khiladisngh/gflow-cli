@@ -35,6 +35,7 @@ from gflow_cli._cli_helpers import (
     spends_credits,
 )
 from gflow_cli.api.transports import lumen_agent_batch, lumen_agent_chat
+from gflow_cli.errors import GFlowError, TransportTimeoutError
 
 console = Console()
 
@@ -395,7 +396,57 @@ def batch_command(
     )
 
     async def _act() -> None:
-        result = await lumen_agent_batch.run_agent_batch(provider_dir, request)
+        try:
+            result = await lumen_agent_batch.run_agent_batch(provider_dir, request)
+        except GFlowError as exc:
+            if report_path is not None:
+                fallback_payload: dict[str, Any] = {
+                    "status": "failed",
+                    "project_id": project_id,
+                    "thread_id": exc.operation_id or (thread_id.strip() if thread_id else None),
+                    "thread_ids": [exc.operation_id] if exc.operation_id else [],
+                    "turn_ids": [],
+                    "mode_used": mode_norm,
+                    "items": [
+                        {
+                            "item_id": item.id,
+                            "prompt": lumen_agent_batch._strip_signed_urls(item.prompt),  # noqa: SLF001
+                            "status": "failed",
+                            "error": lumen_agent_batch._strip_signed_urls(exc.detail),  # noqa: SLF001
+                        }
+                        for item in items
+                    ],
+                    "unmatched_outputs": [],
+                    "trashed_unmatched_ids": [],
+                    "pending_permissions": [],
+                    "credits_approved": 0,
+                    "timed_out": isinstance(exc, TransportTimeoutError),
+                    "timeout_detail": (
+                        lumen_agent_batch._strip_signed_urls(exc.detail)  # noqa: SLF001
+                        if isinstance(exc, TransportTimeoutError)
+                        else None
+                    ),
+                    "completed_media_ids": list(getattr(exc, "completed_media_ids", None) or []),
+                    "error": lumen_agent_batch._strip_signed_urls(exc.detail),  # noqa: SLF001
+                    "charged": exc.charged,
+                    "next_action": exc.next_action,
+                    "profile": profile_name,
+                    "summary": {
+                        "total": len(items),
+                        "matched": 0,
+                        "unmatched_items": 0,
+                        "failed": len(items),
+                        "awaiting_approval": 0,
+                        "skipped": 0,
+                        "downloaded": 0,
+                        "renamed": 0,
+                        "organized": 0,
+                        "unmatched_outputs": 0,
+                        "trashed_unmatched": 0,
+                    },
+                }
+                _write_report_atomic(report_path, fallback_payload)
+            raise
         payload: dict[str, Any] = {
             **result.to_dict(),
             "profile": profile_name,
@@ -411,6 +462,8 @@ def batch_command(
                     click.echo(item.media_id)
         else:
             _emit_batch_table(result, report_path=report_path)
+        if result.timed_out and result.summary.matched == 0:
+            sys.exit(9)
         if result.status in ("error", "failed"):
             sys.exit(1)
 

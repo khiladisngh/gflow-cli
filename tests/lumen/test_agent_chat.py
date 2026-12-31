@@ -1262,3 +1262,97 @@ async def test_say_agent_downloads_only_after_client_exit_releasing_profile_leas
     )
     assert res_active.downloaded_paths == ()
     assert events == ["checkin"]
+
+
+# This is made by Lumen.
+@pytest.mark.asyncio
+async def test_say_agent_timeout_checks_gn0bre_and_attaches_context(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    assert "streamClosed = true;" in lumen_agent_chat._WEBCHANNEL_TURN_JS
+    assert "while (!turnDone && !streamClosed)" in lumen_agent_chat._WEBCHANNEL_TURN_JS
+
+    before_raw = _make_zzl0ze()
+    # 1. Still in_progress after JS timeout -> raises with operation_id & media IDs
+    ev_img = _make_event(
+        "e-img",
+        1795900100,
+        20,
+        [
+            _MID_OUT, 3, 1, "9:16", "Nano Banana 3", None, None, None,
+            _WF_OUT, None, [], [], None, "oak mug",
+        ],
+    )
+    gn0bre_in_prog = [
+        [_TID_1, ["Slow Turn", [1795900000, 0], [1795900240, 0], None, 1]],
+        [[[[[["Generate 3 images"]]]], [], [ev_img], None, 1, "turn-to-1"]],
+    ]
+    page, _ = _make_fake_page(
+        zzl0ze_before=before_raw,
+        zzl0ze_after=before_raw,
+        wc_result={
+            "ok": False,
+            "timedOut": True,
+            "streamStatus": 200,
+            "fwdStatus": 200,
+            "turnId": "turn-to-1",
+            "doneCode": None,
+            "turnDone": False,
+            "creditsApproved": 0,
+            "refusedPermissionIds": [],
+            "permDecisions": [],
+            "events": [ev_img],
+        },
+        gn0bre_payload=gn0bre_in_prog,
+    )
+    fake_client = MagicMock()
+    fake_client.__aenter__ = AsyncMock(return_value=fake_client)
+    fake_client.__aexit__ = AsyncMock(return_value=None)
+    fake_client._checkout_page = AsyncMock(return_value=page)
+    fake_client._checkin_page = MagicMock()
+    monkeypatch.setattr(lumen_agent_chat, "FlowApiClient", lambda **_kw: fake_client)
+    monkeypatch.setattr(lumen_agent_chat, "_mint_chat_token", AsyncMock(return_value="rc-tok-to"))
+
+    orig_read = lumen_agent_chat._read_authoritative_turn
+
+    async def _fast_read(*args: Any, **kwargs: Any) -> Any:
+        kwargs["settle_timeout_s"] = 0.0
+        return await orig_read(*args, **kwargs)
+
+    monkeypatch.setattr(lumen_agent_chat, "_read_authoritative_turn", _fast_read)
+
+    req = lumen_agent_chat.AgentSayRequest(
+        prompt="Generate 3 images", project_id=_PID, timeout_s=240.0
+    )
+    with pytest.raises(TransportTimeoutError) as exc_info:
+        await lumen_agent_chat.say_agent(tmp_path / "prof", req, settings=Settings())
+    assert exc_info.value.operation_id
+    assert exc_info.value.completed_media_ids == [_MID_OUT]
+
+    # 2. Completed in GN0Bre right as JS timed out -> returns completed result cleanly
+    gn0bre_done = [
+        [_TID_1, ["Done Turn", [1795900000, 0], [1795900240, 0], None, 1]],
+        [[[[[["Generate 3 images"]]]], [], [ev_img], None, 2, "turn-to-2"]],
+    ]
+    page2, _ = _make_fake_page(
+        zzl0ze_before=before_raw,
+        zzl0ze_after=before_raw,
+        wc_result={
+            "ok": False,
+            "timedOut": True,
+            "streamStatus": 200,
+            "fwdStatus": 200,
+            "turnId": "turn-to-2",
+            "doneCode": None,
+            "turnDone": False,
+            "creditsApproved": 0,
+            "refusedPermissionIds": [],
+            "permDecisions": [],
+            "events": [ev_img],
+        },
+        gn0bre_payload=gn0bre_done,
+    )
+    fake_client._checkout_page = AsyncMock(return_value=page2)
+    res_ok = await lumen_agent_chat.say_agent(tmp_path / "prof", req, settings=Settings())
+    assert res_ok.status == "completed"
+    assert res_ok.outputs and res_ok.outputs[0].media_id == _MID_OUT
