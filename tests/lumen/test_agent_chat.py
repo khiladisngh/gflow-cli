@@ -1356,3 +1356,48 @@ async def test_say_agent_timeout_checks_gn0bre_and_attaches_context(
     res_ok = await lumen_agent_chat.say_agent(tmp_path / "prof", req, settings=Settings())
     assert res_ok.status == "completed"
     assert res_ok.outputs and res_ok.outputs[0].media_id == _MID_OUT
+
+
+# This is made by Lumen.
+@pytest.mark.asyncio
+async def test_page_wiz_eval_passes_isolated_context_false_under_patchright(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from gflow_cli.api.transports import _lumen_wire
+
+    seen_agent: list[dict[str, Any]] = []
+    seen_wire: list[dict[str, Any]] = []
+
+    class _FakePage:
+        url = f"https://flow.google.com/project/{_PID}"
+
+        async def evaluate(self, js: str, *args: Any, **kwargs: Any) -> dict[str, Any]:
+            if js == lumen_agent_chat._SCRAPE_AGENT_WIZ_JS:
+                seen_agent.append(dict(kwargs))
+                return {"at": "tok", "apiKey": "key", "hasGrecaptcha": True}
+            if js == _lumen_wire.SCRAPE_WIZ_JS:
+                seen_wire.append(dict(kwargs))
+                return {"at": "tok", "fsid": "1", "bl": "bl"}
+            raise AssertionError("unexpected js")
+
+    from gflow_cli import config as gflow_config
+
+    page = _FakePage()
+    monkeypatch.setenv("GFLOW_CLI_BROWSER_ENGINE", "patchright")
+    gflow_config.get_settings.cache_clear()
+    try:
+        await lumen_agent_chat._ensure_project_page_ready(page, _PID)  # type: ignore[arg-type]
+        await _lumen_wire.page_tokens(page, f"/project/{_PID}")  # type: ignore[arg-type]
+        assert seen_agent == [{"isolated_context": False}]
+        assert seen_wire == [{"isolated_context": False}]
+
+        seen_agent.clear()
+        seen_wire.clear()
+        monkeypatch.setenv("GFLOW_CLI_BROWSER_ENGINE", "playwright")
+        gflow_config.get_settings.cache_clear()
+        await lumen_agent_chat._ensure_project_page_ready(page, _PID)  # type: ignore[arg-type]
+        await _lumen_wire.page_tokens(page, f"/project/{_PID}")  # type: ignore[arg-type]
+        assert seen_agent == [{}]
+        assert seen_wire == [{}]
+    finally:
+        gflow_config.get_settings.cache_clear()

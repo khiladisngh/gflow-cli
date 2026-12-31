@@ -44,9 +44,8 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, cast
 
 import structlog
-from playwright.async_api import Error as PlaywrightError
 
-from gflow_cli.api._engine import mint_evaluate_kwargs
+from gflow_cli.api._engine import mint_evaluate_kwargs, retryable_engine_errors
 from gflow_cli.api._flow_workspace import validate_image_file
 from gflow_cli.api._sapisidhash import compute_sapisidhash
 from gflow_cli.api.client import FlowApiClient
@@ -1120,7 +1119,7 @@ async def _ensure_project_page_ready(page: Page, project_id: str) -> dict[str, A
     deadline = time.monotonic() + _PAGE_READY_TIMEOUT_S
     last_info: dict[str, Any] = {}
     while True:
-        raw = await page.evaluate(_SCRAPE_AGENT_WIZ_JS)
+        raw = await cast("Any", page.evaluate)(_SCRAPE_AGENT_WIZ_JS, **mint_evaluate_kwargs())
         last_info = cast("dict[str, Any]", raw) if isinstance(raw, dict) else {}
         if last_info.get("apiKey") and last_info.get("at") and last_info.get("hasGrecaptcha"):
             return last_info
@@ -1162,11 +1161,11 @@ async def _build_sapisid_auth_header(page: Page) -> str:
 async def _capture_panel_state(page: Page) -> tuple[bool, bool]:
     try:
         panel_open = bool(await page.locator(AGENT_PANEL).first.is_visible())
-    except PlaywrightError:
+    except retryable_engine_errors():
         panel_open = False
     try:
         chip_pressed = bool(await page.locator(AGENT_MODE_CHIP).first.count())
-    except PlaywrightError:
+    except retryable_engine_errors():
         chip_pressed = False
     return panel_open, chip_pressed
 

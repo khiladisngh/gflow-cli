@@ -22,9 +22,9 @@ from urllib.parse import parse_qsl, urlencode, urljoin, urlsplit, urlunsplit
 
 import httpx
 import structlog
-from playwright.async_api import Error as PlaywrightError
 
 from gflow_cli.api import flow_wire
+from gflow_cli.api._engine import mint_evaluate_kwargs, retryable_engine_errors
 from gflow_cli.api.client import FlowApiClient
 from gflow_cli.api.flow_wire import WireFallbackReason, WireReadUnavailable
 from gflow_cli.api.refusal import unusual_activity_refusal
@@ -542,7 +542,7 @@ async def page_tokens(
     if not cur.startswith(ORIGIN):
         await page.goto(target, wait_until="domcontentloaded", timeout=45_000)
         await raise_if_known_landing(page, requested=target, at=at_label)
-    raw_eval = await page.evaluate(SCRAPE_WIZ_JS)
+    raw_eval = await cast("Any", page.evaluate)(SCRAPE_WIZ_JS, **mint_evaluate_kwargs())
     tokens_res: dict[str, str] = (
         cast("dict[str, str]", raw_eval) if isinstance(raw_eval, dict) else {}
     )
@@ -552,7 +552,7 @@ async def page_tokens(
     if not at_tok:
         try:
             content = await page.content()
-        except PlaywrightError:
+        except retryable_engine_errors():
             content = ""
         at_tok = extract_wiz_token(content, "SNlM0e") or ""
         fsid = fsid or extract_wiz_token(content, "FdrFJe")

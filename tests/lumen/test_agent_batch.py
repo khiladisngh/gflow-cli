@@ -1190,3 +1190,176 @@ def test_cli_agent_batch_timeout_writes_report_and_exits_9(
     assert fb["timed_out"] is True
     assert fb["thread_id"] == _TID_1
     assert fb["completed_media_ids"] == [_MID_1]
+
+
+# This is made by Lumen.
+@pytest.mark.asyncio
+async def test_run_agent_batch_turn_delay_and_waf_preserves_turn1_media_ids(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from gflow_cli.errors import WafRejectionError
+
+    items = (
+        lumen_agent_batch.AgentBatchItem(id="s1", prompt="Red ceramic mug on oak table"),
+        lumen_agent_batch.AgentBatchItem(id="s2", prompt="Blue glass lantern in fresh snow"),
+    )
+    slept: list[float] = []
+
+    async def _fake_sleep(secs: float) -> None:
+        slept.append(secs)
+
+    monkeypatch.setattr(lumen_agent_batch.asyncio, "sleep", _fake_sleep)
+    monkeypatch.setattr(lumen_agent_batch.random, "uniform", lambda a, b: (a + b) / 2.0)
+
+    client_enters = 0
+
+    class _FakeClient:
+        def __init__(self, **_kw: object) -> None:
+            pass
+
+        async def __aenter__(self) -> _FakeClient:
+            nonlocal client_enters
+            client_enters += 1
+            return self
+
+        async def __aexit__(self, *_exc: object) -> None:
+            return None
+
+        async def _checkout_page(self) -> object:
+            return object()
+
+        def _checkin_page(self, _page: object) -> None:
+            return None
+
+    monkeypatch.setattr(lumen_agent_batch, "FlowApiClient", _FakeClient)
+    monkeypatch.setattr(lumen_agent_batch, "_download_matched_items", AsyncMock())
+    monkeypatch.setattr(lumen_agent_batch, "_rename_matched_items", AsyncMock())
+    monkeypatch.setattr(lumen_agent_batch, "_organize_matched_items", AsyncMock())
+    monkeypatch.setattr(lumen_agent_batch, "_trash_unmatched_outputs", AsyncMock(return_value=()))
+
+    # 1. Default turn_delay=(0, 0) sleeps zero across 2 warm-session turns
+    ok_replies = [
+        lumen_agent_chat.AgentSayResult(
+            project_id=_PID,
+            thread_id=_TID_1,
+            turn_id="t1",
+            status="completed",
+            turn_state="completed",
+            outputs=(_out(_MID_1, workflow_id=_WF_1, prompt="Red ceramic mug on oak table"),),
+        ),
+        lumen_agent_chat.AgentSayResult(
+            project_id=_PID,
+            thread_id=_TID_1,
+            turn_id="t2",
+            status="completed",
+            turn_state="completed",
+            outputs=(_out(_MID_2, workflow_id=_WF_2, prompt="Blue glass lantern in snow"),),
+        ),
+    ]
+
+    async def _say_ok(
+        _p: Path,
+        _req: object,
+        *,
+        settings: object = None,
+        active_client: object = None,
+        active_page: object = None,
+    ) -> lumen_agent_chat.AgentSayResult:
+        assert active_client is not None and active_page is not None
+        return ok_replies.pop(0)
+
+    monkeypatch.setattr(lumen_agent_chat, "say_agent", _say_ok)
+    req_zero = lumen_agent_batch.AgentBatchRequest(
+        project_id=_PID, items=items, mode="single-turn", chunk_size=1
+    )
+    res_zero = await lumen_agent_batch.run_agent_batch(
+        tmp_path, req_zero, settings=_settings(tmp_path)
+    )
+    assert res_zero.status == "completed"
+    assert slept == []
+    assert client_enters == 1
+
+    # 2. turn_delay=(30, 60) sleeps 45s between turns inside 1 shared client,
+    #    and WAF on turn 2 preserves turn 1 media_id with zero extra network calls.
+    waf_exc = WafRejectionError("PUBLIC_ERROR_UNUSUAL_ACTIVITY", charged="no")
+    waf_replies: list[lumen_agent_chat.AgentSayResult | Exception] = [
+        lumen_agent_chat.AgentSayResult(
+            project_id=_PID,
+            thread_id=_TID_1,
+            turn_id="t1",
+            status="completed",
+            turn_state="completed",
+            outputs=(_out(_MID_1, workflow_id=_WF_1, prompt="Red ceramic mug on oak table"),),
+        ),
+        waf_exc,
+    ]
+
+    async def _say_waf(
+        _p: Path,
+        _req: object,
+        *,
+        settings: object = None,
+        active_client: object = None,
+        active_page: object = None,
+    ) -> lumen_agent_chat.AgentSayResult:
+        nxt = waf_replies.pop(0)
+        if isinstance(nxt, Exception):
+            raise nxt
+        return nxt
+
+    dl_mock = AsyncMock()
+    monkeypatch.setattr(lumen_agent_chat, "say_agent", _say_waf)
+    monkeypatch.setattr(lumen_agent_batch, "_download_matched_items", dl_mock)
+    req_delay = lumen_agent_batch.AgentBatchRequest(
+        project_id=_PID, items=items, mode="single-turn", chunk_size=1, turn_delay=(30.0, 60.0)
+    )
+    with pytest.raises(WafRejectionError) as exc_info:
+        await lumen_agent_batch.run_agent_batch(tmp_path, req_delay, settings=_settings(tmp_path))
+    assert slept == [45.0]
+    assert client_enters == 2  # 1 client per batch call
+    assert exc_info.value.completed_media_ids == [_MID_1]
+    assert exc_info.value.operation_id == _TID_1
+    dl_mock.assert_not_awaited()
+
+
+# This is made by Lumen.
+def test_cli_agent_batch_turn_delay_and_partial_waf_report(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from gflow_cli.errors import WafRejectionError
+
+    seen_req: list[lumen_agent_batch.AgentBatchRequest] = []
+    waf_exc = WafRejectionError("PUBLIC_ERROR_UNUSUAL_ACTIVITY", charged="no", operation_id=_TID_1)
+    waf_exc.completed_media_ids = [_MID_1]
+    waf_exc.partial_batch_items = [  # type: ignore[attr-defined]
+        {"item_id": "item-01", "status": "matched", "media_id": _MID_1, "prompt": "Red mug"},
+        {"item_id": "item-02", "status": "skipped", "media_id": None, "prompt": "Blue lantern"},
+    ]
+    waf_exc.partial_thread_ids = [_TID_1]  # type: ignore[attr-defined]
+
+    async def _fake_run(_p: Path, req: lumen_agent_batch.AgentBatchRequest) -> object:
+        seen_req.append(req)
+        raise waf_exc
+
+    monkeypatch.setattr(cli_agent_batch, "_resolve_profile", lambda _p: "gishantsngh")
+    monkeypatch.setattr(cli_agent_batch, "_make_provider_dir", lambda _p: tmp_path / "prof")
+    monkeypatch.setattr(lumen_agent_batch, "run_agent_batch", _fake_run)
+
+    report_path = tmp_path / "waf.result.json"
+    runner = CliRunner()
+    res = runner.invoke(
+        main,
+        [
+            "agent", "batch", "--project", _PID,
+            "--prompt", "Red mug", "--prompt", "Blue lantern",
+            "--chunk-size", "1", "--turn-delay", "30-60",
+            "--report", str(report_path), "--json",
+        ],
+    )
+    assert res.exit_code == 10
+    assert seen_req and seen_req[0].turn_delay == (30.0, 60.0)
+    saved = json.loads(report_path.read_text(encoding="utf-8"))
+    assert saved["status"] == "partial"
+    assert saved["completed_media_ids"] == [_MID_1]
+    assert saved["summary"]["matched"] == 1
+    assert saved["items"][0]["media_id"] == _MID_1

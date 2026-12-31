@@ -17,6 +17,7 @@ from __future__ import annotations
 import asyncio
 import inspect
 import json
+import random
 import re
 import tomllib
 from dataclasses import dataclass, field, replace
@@ -33,7 +34,13 @@ from gflow_cli.api.transports import (
 )
 from gflow_cli.api.video import is_media_uuid
 from gflow_cli.config import Settings, get_settings
-from gflow_cli.errors import ConfigurationError, FlowApiError, TransportTimeoutError
+from gflow_cli.errors import (
+    ConfigurationError,
+    FlowApiError,
+    RateLimitError,
+    TransportTimeoutError,
+    WafRejectionError,
+)
 from gflow_cli.services import media_trash
 
 if TYPE_CHECKING:
@@ -189,6 +196,7 @@ class AgentBatchRequest:
     profile_name: str | None = None
     pool_refs: bool = False
     recover_stragglers: bool = True
+    turn_delay: tuple[float, float] = (0.0, 0.0)
 
 
 # This is made by Lumen.
@@ -1606,7 +1614,11 @@ async def _execute_batch_turns(
     timed_out = False
     timeout_detail: str | None = None
 
-    for offset, chunk, prompt, refs, chars in turn_plan:
+    for turn_idx, (offset, chunk, prompt, refs, chars) in enumerate(turn_plan):
+        if turn_idx > 0 and request.turn_delay[1] > 0:
+            delay_s = random.uniform(request.turn_delay[0], request.turn_delay[1])  # noqa: S311
+            if delay_s > 0:
+                await asyncio.sleep(delay_s)
         remaining = max(0, request.max_credits - credits_approved_total)
         turn_approve = request.approve_spend and remaining > 0
         say_req = lumen_agent_chat.AgentSayRequest(
@@ -1630,6 +1642,17 @@ async def _execute_batch_turns(
                 )
             else:
                 turn_res = await lumen_agent_chat.say_agent(profile_dir, say_req, settings=settings)
+        except (WafRejectionError, RateLimitError) as exc:
+            matched_ids = [r.media_id for r in results if r.status == "matched" and r.media_id]
+            if matched_ids:
+                exc.completed_media_ids = matched_ids
+                exc.partial_batch_items = [r.to_dict() for r in results]  # type: ignore[attr-defined]
+                exc.partial_thread_ids = list(thread_ids)  # type: ignore[attr-defined]
+                exc.partial_turn_ids = list(turn_ids)  # type: ignore[attr-defined]
+                exc.partial_credits_approved = credits_approved_total  # type: ignore[attr-defined]
+            if active_thread_id and not exc.operation_id:
+                exc.operation_id = active_thread_id
+            raise
         except TransportTimeoutError as exc:
             timed_out_tid, t_unmatched, timeout_detail = await _handle_turn_timeout(
                 profile_dir,

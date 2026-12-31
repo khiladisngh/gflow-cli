@@ -35,6 +35,7 @@ from gflow_cli._cli_helpers import (
     spends_credits,
 )
 from gflow_cli.api.transports import lumen_agent_batch, lumen_agent_chat
+from gflow_cli.config import parse_jitter_range
 from gflow_cli.errors import GFlowError, TransportTimeoutError
 
 console = Console()
@@ -147,8 +148,13 @@ def _load_validated_inputs(
     max_credits: int,
     pool_refs: bool = False,
     chunk_size: int = lumen_agent_batch.DEFAULT_CHUNK_SIZE,
+    turn_delay: str = "0",
     is_json: bool,
-) -> tuple[tuple[lumen_agent_batch.AgentBatchItem, ...], lumen_agent_batch.AgentBatchMode]:
+) -> tuple[
+    tuple[lumen_agent_batch.AgentBatchItem, ...],
+    lumen_agent_batch.AgentBatchMode,
+    tuple[float, float],
+]:
     if (manifest_file is not None) == bool(prompts):
         _reject_usage(
             "Provide either --file <manifest.json|toml> or --prompt <text>, not both.",
@@ -158,6 +164,7 @@ def _load_validated_inputs(
         _reject_usage("--thread must not be empty or blank.", is_json=is_json)
     mode_norm: lumen_agent_batch.AgentBatchMode = mode.lower()  # type: ignore[assignment]
     try:
+        parsed_turn_delay = parse_jitter_range(turn_delay.strip() or "0")
         lumen_agent_chat.validate_spend_options(
             approve_spend=approve_spend,
             max_credits=max_credits,
@@ -178,7 +185,7 @@ def _load_validated_inputs(
         )
     except ValueError as exc:
         _reject_usage(str(exc), is_json=is_json)
-    return items, mode_norm
+    return items, mode_norm, parsed_turn_delay
 
 
 # This is made by Lumen.
@@ -320,6 +327,13 @@ def _load_validated_inputs(
     help="Per-turn timeout in seconds (10..900).",
 )
 @click.option(
+    "--turn-delay",
+    "turn_delay",
+    default="0",
+    show_default=True,
+    help="Jittered sleep between turns inside a warm session ('MIN-MAX', 'N', or '0').",
+)
+@click.option(
     "--report",
     "report_path",
     type=click.Path(dir_okay=False, path_type=Path),
@@ -349,6 +363,7 @@ def batch_command(
     approve_spend: bool,
     max_credits: int,
     timeout_s: int,
+    turn_delay: str,
     report_path: Path | None,
     profile: str | None,
     output_format: str = "table",
@@ -356,7 +371,7 @@ def batch_command(
 ) -> None:
     """Run a multi-image Flow Agent batch workflow with matching and housekeeping."""
     is_json = as_json or output_format == OutputFormat.JSON.value
-    items, mode_norm = _load_validated_inputs(
+    items, mode_norm, parsed_turn_delay = _load_validated_inputs(
         manifest_file=manifest_file,
         prompts=prompts,
         mode=mode,
@@ -368,6 +383,7 @@ def batch_command(
         max_credits=max_credits,
         pool_refs=pool_refs,
         chunk_size=chunk_size,
+        turn_delay=turn_delay,
         is_json=is_json,
     )
     profile_name = _resolve_profile(profile)
@@ -393,6 +409,7 @@ def batch_command(
         profile_name=profile_name,
         pool_refs=pool_refs,
         recover_stragglers=recover_stragglers,
+        turn_delay=parsed_turn_delay,
     )
 
     async def _act() -> None:
@@ -400,14 +417,22 @@ def batch_command(
             result = await lumen_agent_batch.run_agent_batch(provider_dir, request)
         except GFlowError as exc:
             if report_path is not None:
-                fallback_payload: dict[str, Any] = {
-                    "status": "failed",
-                    "project_id": project_id,
-                    "thread_id": exc.operation_id or (thread_id.strip() if thread_id else None),
-                    "thread_ids": [exc.operation_id] if exc.operation_id else [],
-                    "turn_ids": [],
-                    "mode_used": mode_norm,
-                    "items": [
+                partial_items = getattr(exc, "partial_batch_items", None)
+                if isinstance(partial_items, list) and partial_items:
+                    p_items: list[dict[str, Any]] = partial_items
+                    p_matched = sum(1 for r in p_items if r.get("status") == "matched")
+                    p_unmatched = sum(1 for r in p_items if r.get("status") == "unmatched")
+                    p_failed = sum(1 for r in p_items if r.get("status") == "failed")
+                    p_awaiting = sum(1 for r in p_items if r.get("status") == "awaiting_approval")
+                    p_skipped = sum(1 for r in p_items if r.get("status") == "skipped")
+                    p_tids = list(getattr(exc, "partial_thread_ids", None) or [])
+                    if exc.operation_id and exc.operation_id not in p_tids:
+                        p_tids.append(exc.operation_id)
+                    p_turns = list(getattr(exc, "partial_turn_ids", None) or [])
+                    p_credits = int(getattr(exc, "partial_credits_approved", 0) or 0)
+                    p_status = "partial" if p_matched > 0 else "failed"
+                else:
+                    p_items = [
                         {
                             "item_id": item.id,
                             "prompt": lumen_agent_batch._strip_signed_urls(item.prompt),  # noqa: SLF001
@@ -415,11 +440,29 @@ def batch_command(
                             "error": lumen_agent_batch._strip_signed_urls(exc.detail),  # noqa: SLF001
                         }
                         for item in items
-                    ],
+                    ]
+                    p_matched, p_unmatched, p_failed = 0, 0, len(items)
+                    p_awaiting, p_skipped = 0, 0
+                    p_tids = [exc.operation_id] if exc.operation_id else []
+                    p_turns = []
+                    p_credits = 0
+                    p_status = "failed"
+                fallback_payload: dict[str, Any] = {
+                    "status": p_status,
+                    "project_id": project_id,
+                    "thread_id": (
+                        p_tids[0]
+                        if p_tids
+                        else (exc.operation_id or (thread_id.strip() if thread_id else None))
+                    ),
+                    "thread_ids": p_tids,
+                    "turn_ids": p_turns,
+                    "mode_used": mode_norm,
+                    "items": p_items,
                     "unmatched_outputs": [],
                     "trashed_unmatched_ids": [],
                     "pending_permissions": [],
-                    "credits_approved": 0,
+                    "credits_approved": p_credits,
                     "timed_out": isinstance(exc, TransportTimeoutError),
                     "timeout_detail": (
                         lumen_agent_batch._strip_signed_urls(exc.detail)  # noqa: SLF001
@@ -432,12 +475,12 @@ def batch_command(
                     "next_action": exc.next_action,
                     "profile": profile_name,
                     "summary": {
-                        "total": len(items),
-                        "matched": 0,
-                        "unmatched_items": 0,
-                        "failed": len(items),
-                        "awaiting_approval": 0,
-                        "skipped": 0,
+                        "total": len(p_items),
+                        "matched": p_matched,
+                        "unmatched_items": p_unmatched,
+                        "failed": p_failed,
+                        "awaiting_approval": p_awaiting,
+                        "skipped": p_skipped,
                         "downloaded": 0,
                         "renamed": 0,
                         "organized": 0,
