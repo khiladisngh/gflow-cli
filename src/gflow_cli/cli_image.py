@@ -28,8 +28,8 @@ from rich.markup import escape
 from rich.table import Table
 
 # This is made by Lumen.
+from gflow_cli import cli_collections, json_output
 from gflow_cli import cli_image_lumen as _lumen_img
-from gflow_cli import json_output
 from gflow_cli._cli_helpers import (
     _FLOW_ID_RE,
     OutputFormat,
@@ -113,24 +113,12 @@ from gflow_cli.errors import (
     DataStoreError,
     GFlowError,
 )
-from gflow_cli.image_batch import (
-    ALLOWED_ASPECT_RATIOS as _ALLOWED_ASPECT_RATIOS,
-)
-from gflow_cli.image_batch import (
-    DEFAULT_ASPECT_RATIO as _DEFAULT_ASPECT_RATIO,
-)
-from gflow_cli.image_batch import (
-    DEFAULT_COUNT as _DEFAULT_COUNT,
-)
-from gflow_cli.image_batch import (
-    DEFAULT_MODEL as _DEFAULT_MODEL,
-)
-from gflow_cli.image_batch import (
-    MAX_BATCH_PROMPTS as _MAX_BATCH_PROMPTS,
-)
-from gflow_cli.image_batch import (
-    MAX_COUNT as _MAX_COUNT,
-)
+from gflow_cli.image_batch import ALLOWED_ASPECT_RATIOS as _ALLOWED_ASPECT_RATIOS
+from gflow_cli.image_batch import DEFAULT_ASPECT_RATIO as _DEFAULT_ASPECT_RATIO
+from gflow_cli.image_batch import DEFAULT_COUNT as _DEFAULT_COUNT
+from gflow_cli.image_batch import DEFAULT_MODEL as _DEFAULT_MODEL
+from gflow_cli.image_batch import MAX_BATCH_PROMPTS as _MAX_BATCH_PROMPTS
+from gflow_cli.image_batch import MAX_COUNT as _MAX_COUNT
 from gflow_cli.image_batch import (
     MAX_PROMPT_FILE_BYTES,
     BatchPromptItem,
@@ -146,9 +134,7 @@ from gflow_cli.image_batch import (
     run_image_batch,
     run_manifest_image_batch,
 )
-from gflow_cli.image_batch import (
-    MIN_COUNT as _MIN_COUNT,
-)
+from gflow_cli.image_batch import MIN_COUNT as _MIN_COUNT
 from gflow_cli.paths import image_output_path, numbered_path, resolve_batch_output_dir
 from gflow_cli.profile_store import account_locale_for
 from gflow_cli.refresh_resolver import (
@@ -629,11 +615,10 @@ _ui_mode_option = click.option(
     type=click.Choice([m.value for m in UiMode], case_sensitive=False),
     default=None,
     help=(
-        "Which Flow UI arm to require: 'classic' (hard aspect controls), "
-        "'agentic' (chat surface; needed for -i), or 'auto' (default) — which "
-        "resolves to classic, the only arm that can satisfy an image request. "
-        "gflow switches to it and aborts (exit 28, retryable) if it can't be "
-        "reached. Overrides GFLOW_CLI_UI_MODE. Single-prompt only."
+        "Image UI mode. On labs.google, 'auto' (default) requests 'classic' unless -i "
+        "requires 'agentic'. An unavailable mode exits 28. 'agentic' rules out direct HTTP. "
+        "UI recovery on flow.google.com can leave the Agent switch off. "
+        "Overrides GFLOW_CLI_UI_MODE. Single-prompt only."
     ),
 )
 
@@ -763,6 +748,7 @@ def t2i(  # NOSONAR
     transport: str | None,
     project_id: str | None,
     project_name: str | None,
+    collection: str | None,
     reference_entities: tuple[str, ...],
     reference_entity_names: tuple[str, ...],
     as_json: bool,
@@ -779,6 +765,7 @@ def t2i(  # NOSONAR
             profile=profile,
             project=project_id,
             project_name=project_name,
+            collection=collection,
             reference_entity=reference_entities,
             reference_entity_name=reference_entity_names,
             character=characters,
@@ -822,6 +809,7 @@ def t2i(  # NOSONAR
         ui_mode=ui_mode,
         thinking_level=thinking_level,
         resolution=resolution,
+        collection=collection,
     )
     check_resolution_model(resolution, model)
 
@@ -861,7 +849,7 @@ def t2i(  # NOSONAR
                 transport=transport,
                 project_id=project_id,
                 project_name=project_name,
-                as_json=as_json,
+                collection=collection,
                 output_format=output_format,
                 tool_specs=tool_specs,
                 # This is made by Lumen.
@@ -1240,7 +1228,7 @@ async def _run_t2i(
     transport: str | None = None,
     project_id: str | None = None,
     project_name: str | None = None,
-    as_json: bool = False,
+    collection: str | None = None,
     output_format: str = "table",
     tool_specs: tuple[str, ...] = (),
     extra_characters: tuple[str, ...] = (),  # This is made by Lumen.
@@ -1249,7 +1237,7 @@ async def _run_t2i(
     recorder = OperationRecorder.open(settings)
     project: ProjectInfo | None = None
     undownloaded: list[str] = []
-    is_json = as_json or output_format == OutputFormat.JSON.value
+    is_json = output_format == OutputFormat.JSON.value
     quiet_output = is_json or output_format == OutputFormat.ID.value
     try:
         check_request_models(profile_dir, [req.model])
@@ -1301,6 +1289,27 @@ async def _run_t2i(
                 *project.title_warnings(),
                 *saved_images_warnings(req, images, saved_paths),
             ]
+            _record_generated_images_safe(
+                recorder,
+                profile_name=profile_name,
+                profile_dir=profile_dir,
+                project=project,
+                project_created=project_created,
+                request=req,
+                images=images,
+                saved_paths=saved_paths,
+                input_media_ids=[],
+                operation_kind="t2i",
+            )
+            col_extra = await cli_collections.maybe_move_cli_images(
+                project.project_id,
+                images,
+                collection,
+                profile_name,
+                output_format,
+                client=client,
+                saved_paths=None if out or output_file else saved_paths,
+            )
 
             if output_format == OutputFormat.ID.value:
                 for img in images[: len(saved_paths)]:
@@ -1315,24 +1324,14 @@ async def _run_t2i(
                         saved_paths=saved_paths,
                         requested=count,
                         warnings=checks,
-                    ),
+                    )
+                    | col_extra,
                 )
             else:
-                _print_t2i_summary(images, saved_paths)
+                _print_image_summary(_T2I_PROJECT_TITLE, images, saved_paths)
                 _print_missing_images_note(count, len(images), checks)
+                cli_collections.print_collection_move_note(col_extra, collection)
 
-            _record_generated_images_safe(
-                recorder,
-                profile_name=profile_name,
-                profile_dir=profile_dir,
-                project=project,
-                project_created=project_created,
-                request=req,
-                images=images,
-                saved_paths=saved_paths,
-                input_media_ids=[],
-                operation_kind="t2i",
-            )
             exit_if_partial(images, saved_paths)
     except Exception as exc:
         # #341: persist the failure before re-raising. A failed download already
@@ -1361,9 +1360,9 @@ def _print_missing_images_note(requested: int, returned: int, warnings: list[Any
     print_result_warnings(console, warnings)
 
 
-def _print_t2i_summary(images: list[GeneratedImage], saved_paths: list[Path]) -> None:
+def _print_image_summary(title: str, images: list[GeneratedImage], saved_paths: list[Path]) -> None:
     """Render a Rich table of generated images and where they landed."""
-    table = Table(title=_T2I_PROJECT_TITLE)
+    table = Table(title=title)
     table.add_column("media_name", overflow="fold")
     table.add_column("seed", justify="right")
     table.add_column("dimensions")
@@ -1666,6 +1665,7 @@ def i2i(  # NOSONAR
     transport: str | None,
     project_id: str | None,
     project_name: str | None,
+    collection: str | None,
     reference_entities: tuple[str, ...],
     reference_entity_names: tuple[str, ...],
     as_json: bool,
@@ -1706,6 +1706,7 @@ def i2i(  # NOSONAR
             profile=profile,
             project=project_id,
             project_name=project_name,
+            collection=collection,
             reference_entity=reference_entities,
             reference_entity_name=reference_entity_names,
             character=characters,
@@ -1769,7 +1770,7 @@ def i2i(  # NOSONAR
             transport=transport,
             project_id=project_id,
             project_name=project_name,
-            as_json=as_json,
+            collection=collection,
             output_format=output_format,
             tool_specs=tool_specs,
         ),
@@ -1785,6 +1786,8 @@ def _planned_i2i_visibility(
     profile_name: str,
     project_id: str | None,
     transport: str | None,
+    *,
+    count: int,
 ) -> BrowserVisibility:
     """The launch visibility of an i2i request, decided before launch on the request the
     client sends. A new project holds none of the references, so a run without ``--project``
@@ -1794,6 +1797,8 @@ def _planned_i2i_visibility(
     refs = [r for r in params.classified_refs if isinstance(r, ImageRef)]
     uuid_refs = _enrich_uuid_refs(refs, profile_name, project_id=project_id)
     request = i2i_request(params, uuid_refs)
+    if count != request.count:
+        request = replace(request, count=count)
     return image_visibility(settings, request, project_id=project_id, transport=transport)
 
 
@@ -1809,7 +1814,7 @@ async def _run_i2i(
     transport: str | None = None,
     project_id: str | None = None,
     project_name: str | None = None,
-    as_json: bool = False,
+    collection: str | None = None,
     output_format: str = "table",
     tool_specs: tuple[str, ...] = (),
 ) -> None:
@@ -1822,14 +1827,14 @@ async def _run_i2i(
     req: GenerateImageRequest | None = None
     project: ProjectInfo | None = None
     undownloaded: list[str] = []
-    is_json = as_json or output_format == OutputFormat.JSON.value
+    is_json = output_format == OutputFormat.JSON.value
     quiet_output = is_json or output_format == OutputFormat.ID.value
     try:
         check_request_models(profile_dir, [params.model])
         async with FlowApiClient(
             profile_dir=profile_dir,
             visibility=_planned_i2i_visibility(
-                settings, params, profile_name, project_id, transport
+                settings, params, profile_name, project_id, transport, count=count
             ),
             transport=transport,
             out_dir=out if out is not None else output_root,
@@ -1913,6 +1918,29 @@ async def _run_i2i(
                 *project.title_warnings(),
                 *saved_images_warnings(req, images, saved_paths, local_refs),
             ]
+            _record_generated_images_safe(
+                recorder,
+                profile_name=profile_name,
+                profile_dir=profile_dir,
+                project=project,
+                project_created=project_created,
+                request=req,
+                images=images,
+                saved_paths=saved_paths,
+                # Only uploaded UUID refs have a flow_media_id to persist as INPUT; the
+                # recorder skips the rest.
+                input_media_ids=[ref.name for ref in req.refs],
+                operation_kind="i2i",
+            )
+            col_extra = await cli_collections.maybe_move_cli_images(
+                project.project_id,
+                images,
+                collection,
+                profile_name,
+                output_format,
+                client=client,
+                saved_paths=None if out or output_file else saved_paths,
+            )
 
             if output_format == OutputFormat.ID.value:
                 for img in images[: len(saved_paths)]:
@@ -1928,29 +1956,14 @@ async def _run_i2i(
                         ref_count=n_refs,
                         requested=count,
                         warnings=checks,
-                    ),
+                    )
+                    | col_extra,
                 )
             else:
-                _print_i2i_summary(images, saved_paths)
+                _print_image_summary(I2I_PROJECT_TITLE, images, saved_paths)
                 _print_missing_images_note(count, len(images), checks)
+                cli_collections.print_collection_move_note(col_extra, collection)
 
-            _record_generated_images_safe(
-                recorder,
-                profile_name=profile_name,
-                profile_dir=profile_dir,
-                project=project,
-                project_created=project_created,
-                request=req,
-                images=images,
-                saved_paths=saved_paths,
-                # Only already-uploaded UUID refs have a flow_media_id we
-                # can persist as INPUT. Local files attached via the media
-                # dialog don't surface a media_id at this layer; the recorder
-                # will skip them silently (record_generated_images guards on
-                # repo.get_asset_by_flow_media_id returning None).
-                input_media_ids=[ref.name for ref in req.refs],
-                operation_kind="i2i",
-            )
             exit_if_partial(images, saved_paths)
     except Exception as exc:
         # #341: persist the failure before re-raising. ``req`` is None when the
@@ -1970,20 +1983,5 @@ async def _run_i2i(
         raise
     finally:
         recorder.close()
-
-
-def _print_i2i_summary(images: list[GeneratedImage], saved_paths: list[Path]) -> None:
-    """Render a Rich table of generated images and where they landed."""
-    table = Table(title=I2I_PROJECT_TITLE)
-    table.add_column("media_name", overflow="fold")
-    table.add_column("seed", justify="right")
-    table.add_column("dimensions")
-    table.add_column("output_path", overflow="fold")
-    for img, path in zip(images, saved_paths, strict=False):  # a prefix when partial (#1477)
-        w, h = img.dimensions
-        table.add_row(img.media_name, str(img.seed), f"{w}x{h}", safe_path_text(path))
-    console.print(table)
-
-
 # This is made by Lumen.
 _lumen_img.register_lumen_image_commands(image)

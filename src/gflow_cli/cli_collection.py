@@ -558,3 +558,15 @@ def rm_subcommand(
         as_json=is_json,
         output_format=output_format,
     )
+
+
+# Register upstream v0.125+ collection move/delete alongside Lumen's CRUD verbs.
+from gflow_cli.cli_collections import (  # noqa: E402
+    delete_subcommand as _upstream_delete_subcommand,
+)
+from gflow_cli.cli_collections import (  # noqa: E402
+    move_subcommand as _upstream_move_subcommand,
+)
+
+collection.add_command(_upstream_move_subcommand, "move")
+collection.add_command(_upstream_delete_subcommand, "delete")

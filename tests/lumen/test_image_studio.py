@@ -984,21 +984,31 @@ class TestImageStudioCli:
         fake_client.transport = MagicMock(spec=DirectHttpTransport)
 
         with patch.object(mod, "get_settings", return_value=MagicMock(flow_host="auto")):
-            # Landscape / multi-output NB3 falls outside direct_can_serve -> Lumen studio ogiZ0b
+            # Multi-output NB3 falls outside direct_can_serve -> Lumen studio ogiZ0b
+            # (v0.125+ upstream direct_can_serve now handles all 5 classic count-1 aspects natively)
             assert mod.should_use_lumen_studio_direct(
                 fake_client,
                 GenerateImageRequest(
                     prompt="city rain",
                     aspect=Aspect.LANDSCAPE,
+                    count=2,
                     model=Model.BELUGA_THINKING_MED,
                 ),
             )
-            # Portrait count-1 NB3 goes through upstream direct_can_serve when no Lumen extras exist
+            # Portrait & landscape count-1 NB3 go through upstream direct_can_serve
             assert not mod.should_use_lumen_studio_direct(
                 fake_client,
                 GenerateImageRequest(
                     prompt="city rain",
                     aspect=Aspect.PORTRAIT,
+                    model=Model.BELUGA_THINKING_MED,
+                ),
+            )
+            assert not mod.should_use_lumen_studio_direct(
+                fake_client,
+                GenerateImageRequest(
+                    prompt="city rain",
+                    aspect=Aspect.LANDSCAPE,
                     model=Model.BELUGA_THINKING_MED,
                 ),
             )

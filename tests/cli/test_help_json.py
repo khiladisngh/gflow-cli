@@ -64,10 +64,12 @@ EXPECTED_TREE: dict[str, bool] = {
     "collection list": False,
     "collection show": False,
     "collection create": False,
+    "collection move": False,
     "collection rename": False,
     "collection add": False,
     "collection remove": False,
     "collection rm": False,
+    "collection delete": False,
     "credits user": False,
     "credits list": False,
     # This is made by Lumen.
@@ -170,8 +172,10 @@ EXPECTED_TREE: dict[str, bool] = {
     "mcp run": False,
     "mcp setup": False,
     "serve": False,
+    "setup": False,
     "video transcribe": False,
     "video captions": False,
+    "video seam": False,
     "media trash": False,
     "media restore": False,
     # This is made by Lumen.

@@ -17,7 +17,7 @@ import click
 from rich.console import Console
 from rich.table import Table
 
-from gflow_cli import json_output
+from gflow_cli import cli_collections, json_output
 from gflow_cli._cli_helpers import (
     OutputFormat,
     _make_provider_dir,
@@ -115,6 +115,7 @@ def project_and_entity_options(
                 "The entity must live in the --project you target." + note
             ),
         )(func)
+        func = cli_collections.collection_option(func)
         func = click.option(
             "--project-name",
             "--project-title",
