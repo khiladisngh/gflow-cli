@@ -280,19 +280,25 @@ async (cfg) => {
   let streamStatus = 0;
   let streamError = null;
   let fwdStatus = 0;
+  let reconnects = 0;
+  let emptyReconnects = 0;
 
-  const getParams = new URLSearchParams({
-    gsessionid,
-    VER: '8',
-    RID: 'rpc',
-    SID: sid,
-    AID: '0',
-    CI: '0',
-    TYPE: 'xmlhttp',
-    zx: randZx(),
-    t: '1',
-  });
-  const getPromise = fetch(`${cfg.baseUrl}?${getParams.toString()}`, {
+  function makeGetUrl(aid) {
+    const getParams = new URLSearchParams({
+      gsessionid,
+      VER: '8',
+      RID: 'rpc',
+      SID: sid,
+      AID: String(aid),
+      CI: '0',
+      TYPE: 'xmlhttp',
+      zx: randZx(),
+      t: '1',
+    });
+    return `${cfg.baseUrl}?${getParams.toString()}`;
+  }
+
+  let pendingGet = fetch(makeGetUrl(0), {
     method: 'GET',
     credentials: 'include',
     signal: controller.signal,
@@ -308,9 +314,13 @@ async (cfg) => {
   }
 
   try {
-    const getResp = await getPromise;
-    streamStatus = getResp.status;
-    if (getResp.ok && getResp.body) {
+    while (!turnDone && !streamClosed && !timedOut) {
+      const getResp = await pendingGet;
+      pendingGet = null;
+      streamStatus = getResp.status;
+      if (!getResp.ok || !getResp.body) break;
+      const aidBefore = lastAid;
+      const evBefore = collectedEvents.length;
       const reader = getResp.body.getReader();
       const dec = new TextDecoder();
       let buf = '';
@@ -395,6 +405,19 @@ async (cfg) => {
           if (turnDone || streamClosed) break;
         }
       }
+      if (!turnDone && !streamClosed && !timedOut) {
+        const progressed = (lastAid !== aidBefore) || (collectedEvents.length > evBefore);
+        emptyReconnects = progressed ? 0 : (emptyReconnects + 1);
+        reconnects += 1;
+        if (emptyReconnects >= 3 || reconnects >= 12) break;
+        await new Promise((r) => setTimeout(r, 250));
+        if (turnDone || streamClosed || timedOut) break;
+        pendingGet = fetch(makeGetUrl(lastAid), {
+          method: 'GET',
+          credentials: 'include',
+          signal: controller.signal,
+        });
+      }
     }
   } catch (e) {
     if (!turnDone) {
@@ -402,7 +425,9 @@ async (cfg) => {
     }
   } finally {
     clearTimeout(timer);
-    await terminate();
+    if (turnDone || fwdStatus !== 200) {
+      await terminate();
+    }
   }
 
   return {
@@ -417,6 +442,7 @@ async (cfg) => {
     doneCode,
     turnDone,
     streamClosed,
+    reconnects,
     creditsApproved,
     refusedPermissionIds,
     permDecisions,
@@ -610,6 +636,7 @@ class AgentSayRequest:
     max_credits: int = 0
     download_dir: Path | None = None
     timeout_s: float = 180.0
+    expected_outputs: int | None = None
 
 
 # This is made by Lumen.
@@ -1488,6 +1515,12 @@ def _decode_stream_fallback_turn(
     )
 
 
+_TERMINAL_OUTPUT_STATUSES = frozenset({
+    "success", "failed", "canceled", "cancelled", "completed", "error",
+})
+_GN0BRE_BACKOFF_SCHEDULE_S = (5.0, 8.0, 12.0, 15.0)
+
+
 async def _read_authoritative_turn(
     page: Page,
     project_id: str,
@@ -1497,10 +1530,14 @@ async def _read_authoritative_turn(
     expected_turn_id: str | None,
     settle_timeout_s: float = _GN0BRE_SETTLE_TIMEOUT_S,
     poll_s: float = _GN0BRE_POLL_S,
+    expected_output_count: int | None = None,
+    progressive_backoff: bool = False,
 ) -> lumen_agent_threads.AgentTurn | None:
     source_path = f"/project/{project_id}"
     deadline = time.monotonic() + max(0.0, settle_timeout_s)
     best: lumen_agent_threads.AgentTurn | None = None
+    prev_terminal_ids: tuple[str, ...] | None = None
+    poll_idx = 0
     while True:
         try:
             raw = await _page_rpc(
@@ -1516,12 +1553,34 @@ async def _read_authoritative_turn(
                 best = match
                 if match.state in ("completed", "error", "cancelled", "awaiting_input"):
                     return match
+                if (
+                    expected_output_count
+                    and expected_output_count >= 1
+                    and match.state == "in_progress"
+                ):
+                    terminal_ids = tuple(
+                        o.media_id or str(idx)
+                        for idx, o in enumerate(match.outputs)
+                        if str(getattr(o, "status", "") or "").lower() in _TERMINAL_OUTPUT_STATUSES
+                    )
+                    if len(terminal_ids) >= expected_output_count:
+                        if prev_terminal_ids == terminal_ids:
+                            return match
+                        prev_terminal_ids = terminal_ids
+                    else:
+                        prev_terminal_ids = None
         except FlowApiError as exc:
             if exc.code != _GRPC_NOT_FOUND:
                 raise
         if time.monotonic() >= deadline:
             return best
-        await asyncio.sleep(poll_s)
+        if progressive_backoff:
+            idx_b = min(poll_idx, len(_GN0BRE_BACKOFF_SCHEDULE_S) - 1)
+            step_delay = _GN0BRE_BACKOFF_SCHEDULE_S[idx_b]
+        else:
+            step_delay = poll_s
+        poll_idx += 1
+        await asyncio.sleep(step_delay)
 
 
 def _select_turn(
@@ -1820,7 +1879,9 @@ async def _execute_turn_on_page(
         expected_turn_number=turn_number,
         expected_turn_id=stream_turn.turn_id,
         settle_timeout_s=settle_s,
-        poll_s=2.0 if stream_timed_out else (3.0 if dropped_stream else _GN0BRE_POLL_S),
+        poll_s=2.0 if stream_timed_out else (5.0 if dropped_stream else _GN0BRE_POLL_S),
+        expected_output_count=request.expected_outputs,
+        progressive_backoff=dropped_stream and not stream_timed_out,
     )
     final_turn = auth_turn or stream_turn
     if stream_timed_out and final_turn.state not in (

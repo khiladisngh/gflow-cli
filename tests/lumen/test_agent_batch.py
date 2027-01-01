@@ -1363,3 +1363,20 @@ def test_cli_agent_batch_turn_delay_and_partial_waf_report(
     assert saved["completed_media_ids"] == [_MID_1]
     assert saved["summary"]["matched"] == 1
     assert saved["items"][0]["media_id"] == _MID_1
+
+
+def test_bind_item_prompt_for_pool_prepends_image_map_when_prose_and_ref_tokens_mix() -> None:
+    pooled = ("u-della", "u-outfit-d", "u-zoya", "u-outfit-z")
+    local = ("u-zoya", "u-outfit-z")
+    prompt = (
+        "Reference roles: image 1 is Zoya's sheet; image 2 is Zoya's outfit only. "
+        "Zoya matches image 1 and image 2. "
+        "[Reference roles: {ref1} = Zoya sheet; {ref2} = Zoya outfit]"
+    )
+    bound = lumen_agent_batch._bind_item_prompt_for_pool(
+        prompt, local_refs=local, pooled_refs=pooled
+    )
+    assert bound.startswith(
+        "[Use ONLY these attached references in order: image 1={ref3}, image 2={ref4}] "
+    )
+    assert "{ref3} = Zoya sheet; {ref4} = Zoya outfit" in bound

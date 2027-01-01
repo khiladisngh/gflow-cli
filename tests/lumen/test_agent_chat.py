@@ -942,12 +942,13 @@ async def test_say_agent_clean_eof_without_turn_done_polls_gn0bre(
     monkeypatch.setattr(lumen_agent_chat, "FlowApiClient", lambda **_kw: fake_client)
     monkeypatch.setattr(lumen_agent_chat, "_mint_chat_token", AsyncMock(return_value="rc-tok-eof"))
 
-    seen_kwargs: dict[str, float] = {}
+    seen_kwargs: dict[str, Any] = {}
     orig_read = lumen_agent_chat._read_authoritative_turn
 
     async def _spy_read(*args: Any, **kwargs: Any) -> Any:
         seen_kwargs["settle_timeout_s"] = float(kwargs.get("settle_timeout_s", 0.0))
         seen_kwargs["poll_s"] = float(kwargs.get("poll_s", 0.0))
+        seen_kwargs["progressive_backoff"] = bool(kwargs.get("progressive_backoff", False))
         return await orig_read(*args, **kwargs)
 
     monkeypatch.setattr(lumen_agent_chat, "_read_authoritative_turn", _spy_read)
@@ -961,7 +962,8 @@ async def test_say_agent_clean_eof_without_turn_done_polls_gn0bre(
     assert res.status == "completed"
     assert res.turn_id == "turn-eof-1"
     assert seen_kwargs["settle_timeout_s"] > lumen_agent_chat._GN0BRE_SETTLE_TIMEOUT_S
-    assert seen_kwargs["poll_s"] == 3.0
+    assert seen_kwargs["poll_s"] == 5.0
+    assert seen_kwargs["progressive_backoff"] is True
 
 
 # ---------------------------------------------------------------------------
@@ -1401,3 +1403,116 @@ async def test_page_wiz_eval_passes_isolated_context_false_under_patchright(
         assert seen_wire == [{}]
     finally:
         gflow_config.get_settings.cache_clear()
+
+
+def test_webchannel_js_reconnects_and_only_terminates_when_done_or_fwd_failed() -> None:
+    js = lumen_agent_chat._WEBCHANNEL_TURN_JS
+    assert "makeGetUrl(lastAid)" in js
+    assert "AID: String(aid)" in js
+    assert "emptyReconnects >= 3 || reconnects >= 12" in js
+    assert "if (turnDone || fwdStatus !== 200)" in js
+    assert "reconnects," in js
+
+
+@pytest.mark.asyncio
+async def test_read_authoritative_turn_progressive_backoff_and_early_terminal_exit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    sleeps: list[float] = []
+
+    async def _fake_sleep(delay: float) -> None:
+        sleeps.append(delay)
+
+    calls = {"n": 0}
+
+    async def _fake_rpc(*_args: Any, **_kwargs: Any) -> dict[str, Any]:
+        calls["n"] += 1
+        # Still "in_progress" on server, but all 2 expected outputs are terminal ("success")
+        return {"turn": calls["n"]}
+
+    out1 = lumen_agent_threads.AgentGeneratedOutput(
+        media_id="11111111-1111-4111-8111-111111111111",
+        media_type="image",
+        status="success",
+    )
+    out2 = lumen_agent_threads.AgentGeneratedOutput(
+        media_id="22222222-2222-4222-8222-222222222222",
+        media_type="image",
+        status="success",
+    )
+    turn_obj = lumen_agent_threads.AgentTurn(
+        turn_index=1,
+        turn_id="turn-1",
+        state="in_progress",
+        outputs=(out1, out2),
+    )
+
+    monkeypatch.setattr(lumen_agent_chat.asyncio, "sleep", _fake_sleep)
+    monkeypatch.setattr(lumen_agent_chat, "_page_rpc", _fake_rpc)
+    monkeypatch.setattr(
+        lumen_agent_threads,
+        "parse_thread_detail",
+        lambda pid, _raw: lumen_agent_threads.AgentThreadDetail(
+            thread=lumen_agent_threads.AgentThreadSummary(
+                thread_id="thr-1",
+                project_id=pid,
+                title="t",
+            ),
+            turns=(turn_obj,),
+        ),
+    )
+
+    res = await lumen_agent_chat._read_authoritative_turn(
+        object(),  # type: ignore[arg-type]
+        _PID,
+        "thr-1",
+        expected_turn_number=1,
+        expected_turn_id="turn-1",
+        settle_timeout_s=120.0,
+        expected_output_count=2,
+        progressive_backoff=True,
+    )
+    assert res is not None and res.turn_id == "turn-1"
+    assert calls["n"] == 2  # stabilized after 1 settle poll
+    assert sleeps == [5.0]
+
+    # Verify progressive backoff schedule when outputs are NOT yet terminal
+    sleeps.clear()
+    mono = [0.0]
+    monkeypatch.setattr(lumen_agent_chat.time, "monotonic", lambda: mono[0])
+
+    async def _advance_sleep(delay: float) -> None:
+        sleeps.append(delay)
+        mono[0] += delay
+
+    monkeypatch.setattr(lumen_agent_chat.asyncio, "sleep", _advance_sleep)
+    pending_turn = lumen_agent_threads.AgentTurn(
+        turn_index=1,
+        turn_id="turn-1",
+        state="in_progress",
+        outputs=(),
+    )
+    monkeypatch.setattr(
+        lumen_agent_threads,
+        "parse_thread_detail",
+        lambda pid, _raw: lumen_agent_threads.AgentThreadDetail(
+            thread=lumen_agent_threads.AgentThreadSummary(
+                thread_id="thr-1",
+                project_id=pid,
+                title="t",
+            ),
+            turns=(pending_turn,),
+        ),
+    )
+    res2 = await lumen_agent_chat._read_authoritative_turn(
+        object(),  # type: ignore[arg-type]
+        _PID,
+        "thr-1",
+        expected_turn_number=1,
+        expected_turn_id="turn-1",
+        settle_timeout_s=50.0,
+        expected_output_count=2,
+        progressive_backoff=True,
+    )
+    assert res2 is not None
+    assert sleeps == [5.0, 8.0, 12.0, 15.0, 15.0]

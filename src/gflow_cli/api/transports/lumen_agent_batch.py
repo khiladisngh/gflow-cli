@@ -93,6 +93,7 @@ MAX_TURN_REFS = 14
 _STRAGGLER_POLL_DELAYS_S: tuple[float, ...] = (4.0, 8.0, 12.0, 16.0)
 _MAX_STEM_LEN = 120
 _POOL_REF_TOKEN_RE = re.compile(r"\{\{ref\d*\}\}|\{ref(\d*)\}", re.IGNORECASE)
+_PROSE_IMAGE_INDEX_RE = re.compile(r"\bimages?\s+\d+\b", re.IGNORECASE)
 
 AgentBatchMode = Literal["auto", "single-turn", "per-item"]
 ResolvedBatchMode = Literal["single-turn", "per-item"]
@@ -606,6 +607,7 @@ def _bind_item_prompt_for_pool(
     mapped = [index_by_ref[ref] for ref in local_refs if ref in index_by_ref]
     if not mapped:
         return prompt
+    bindings = ", ".join(f"image {k}={{ref{m}}}" for k, m in enumerate(mapped, start=1))
     if _POOL_REF_TOKEN_RE.search(prompt):
 
         def _remap(match: re.Match[str]) -> str:
@@ -617,8 +619,11 @@ def _bind_item_prompt_for_pool(
                 return f"{{ref{mapped[local_idx - 1]}}}"
             return match.group(0)
 
-        return _POOL_REF_TOKEN_RE.sub(_remap, prompt)
-    bindings = ", ".join(f"image {k}={{ref{m}}}" for k, m in enumerate(mapped, start=1))
+        remapped = _POOL_REF_TOKEN_RE.sub(_remap, prompt)
+        marker = "[Use ONLY these attached references in order:"
+        if _PROSE_IMAGE_INDEX_RE.search(remapped) and marker not in remapped:
+            return f"{marker} {bindings}] {remapped}"
+        return remapped
     return f"[Use ONLY these attached references in order: {bindings}] {prompt}"
 
 
@@ -1630,6 +1635,7 @@ async def _execute_batch_turns(
             approve_spend=turn_approve,
             max_credits=remaining if turn_approve else 0,
             timeout_s=request.timeout_s,
+            expected_outputs=len(chunk),
         )
         try:
             if active_client is not None:
@@ -1736,7 +1742,7 @@ async def run_agent_batch(
         for item in request.items
     ]
     can_share_session = "active_client" in inspect.signature(lumen_agent_chat.say_agent).parameters
-    if can_share_session and len(turn_plan) > 1:
+    if can_share_session and len(turn_plan) >= 1:
         async with FlowApiClient(profile_dir=profile_dir, settings=resolved_settings) as client:
             page = await client._checkout_page()  # noqa: SLF001  # pyright: ignore[reportPrivateUsage]
             try:
