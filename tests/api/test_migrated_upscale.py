@@ -7,10 +7,12 @@ import json
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+import structlog.testing
 from playwright.async_api import Error as PlaywrightError
 
 from gflow_cli.api.image_upscale import TargetResolution
 from gflow_cli.api.transports.migrated_upscale import (
+    _DEFAULT_TIMEOUT_S,
     IMAGE_UPSCALE_WRONG_SIZE,
     menu_token_pattern,
     upscale_image_migrated,
@@ -459,3 +461,202 @@ async def test_migrated_upscale_rejects_an_unreadable_image_as_wrong_size() -> N
 
     assert exc_info.value.route == IMAGE_UPSCALE_WRONG_SIZE
     assert "unreadable" in exc_info.value.detail
+
+
+# --- post-click LcEY2c GET media fetch capture & magic-byte blob fallback -------------
+
+
+async def _emit_media_fetch(
+    page: MagicMock,
+    body: bytes | Exception,
+    *,
+    url: str = "https://flow.google.com/asb/fake-token",
+    method: str = "GET",
+    resource_type: str = "fetch",
+    status: int = 200,
+) -> None:
+    res = MagicMock()
+    res.url = url
+    res.status = status
+    req = MagicMock()
+    req.method = method
+    req.resource_type = resource_type
+    res.request = req
+    if isinstance(body, Exception):
+        res.body = AsyncMock(side_effect=body)
+    else:
+        res.body = AsyncMock(return_value=body)
+    for handler in list(page.response_handlers):
+        await handler(res)
+
+
+def test_default_timeout_is_120s() -> None:
+    assert _DEFAULT_TIMEOUT_S == 120.0
+
+
+async def test_migrated_upscale_lcey2c_then_asb_fetch_4k_without_blob() -> None:
+    """LcEY2c media record followed by GET /asb/<token> fetch settles without blob capture."""
+    png_4k = png_bytes(3504, 4672)
+    record = json.dumps([["342fc037", "9936110a"]])
+    rpc_body = ")]}'\n\n99\n" + json.dumps([["wrb.fr", "LcEY2c", record]])
+    holder: list[MagicMock] = []
+
+    async def reply() -> None:
+        await emit_response(holder[0], rpc_body, rpcid="LcEY2c")
+        await _emit_media_fetch(holder[0], png_4k)
+
+    item = FakeItem("4K", on_click=reply)
+    page = fake_page([item], captured_b64=None)
+    holder.append(page)
+
+    with structlog.testing.capture_logs() as logs:
+        assert await _run(page, resolution=TargetResolution.RES_4K) == png_4k
+
+    serialized = json.dumps(logs)
+    assert "fake-token" not in serialized
+    assert "/asb/" not in serialized
+
+
+@pytest.mark.parametrize(
+    ("url", "resource_type"),
+    [
+        ("https://flow.google.com/asb/secret-tok", "xhr"),
+        ("https://flow-content.google/image/fake-4k-id", "fetch"),
+        ("https://cdn.flow-content.google/image/fake-4k-id", "fetch"),
+        ("https://lh3.googleusercontent.com/media-id=s0", "fetch"),
+        ("https://ci3.googleusercontent.com/media-id=s0", "fetch"),
+        ("https://lh4.google.com/media-id=s0", "fetch"),
+        ("https://storage.googleapis.com/bucket/upscaled.png", "fetch"),
+    ],
+)
+async def test_migrated_upscale_accepts_google_media_fetch_hosts(
+    url: str, resource_type: str
+) -> None:
+    png_4k = png_bytes(3504, 4672)
+    holder: list[MagicMock] = []
+
+    async def reply() -> None:
+        await _emit_media_fetch(holder[0], png_4k, url=url, resource_type=resource_type)
+
+    page = fake_page([FakeItem("4K", on_click=reply)])
+    holder.append(page)
+
+    with structlog.testing.capture_logs() as logs:
+        assert await _run(page, resolution=TargetResolution.RES_4K) == png_4k
+
+    assert url not in json.dumps(logs)
+
+
+async def test_migrated_upscale_lcey2c_then_flow_content_fetch_4k() -> None:
+    """LcEY2c media record followed by GET flow-content.google/image/<id> settles cleanly."""
+    png_4k = png_bytes(3504, 4672)
+    url = "https://flow-content.google/image/fake-4k-id"
+    record = json.dumps([["342fc037", "9936110a"]])
+    rpc_body = ")]}'\n\n99\n" + json.dumps([["wrb.fr", "LcEY2c", record]])
+    holder: list[MagicMock] = []
+
+    async def reply() -> None:
+        await emit_response(holder[0], rpc_body, rpcid="LcEY2c")
+        await _emit_media_fetch(holder[0], png_4k, url=url, resource_type="fetch", status=200)
+
+    page = fake_page([FakeItem("4K", on_click=reply)], captured_b64=None)
+    holder.append(page)
+
+    with structlog.testing.capture_logs() as logs:
+        assert await _run(page, resolution=TargetResolution.RES_4K) == png_4k
+
+    serialized = json.dumps(logs)
+    assert "fake-4k-id" not in serialized
+    assert "flow-content.google" not in serialized
+
+
+@pytest.mark.parametrize(
+    ("url", "resource_type", "method", "status", "body"),
+    [
+        ("https://flow.google.com/asb/fake-token", "fetch", "GET", 200, png_bytes(512, 512)),
+        ("https://flow.google.com/asb/fake-token", "fetch", "GET", 200, png_bytes(1536, 2048)),
+        ("https://flow.google.com/asb/fake-token", "image", "GET", 200, png_bytes(3504, 4672)),
+        ("https://flow.google.com/asb/fake-token", "fetch", "POST", 200, png_bytes(3504, 4672)),
+        ("https://flow.google.com/asb/fake-token", "fetch", "GET", 403, png_bytes(3504, 4672)),
+        ("https://example.com/asb/fake-token", "fetch", "GET", 200, png_bytes(3504, 4672)),
+        ("https://flow.google.com/asb/fake-token", "fetch", "GET", 200, b"not-an-image"),
+    ],
+)
+async def test_migrated_upscale_ignores_invalid_or_undersized_media_fetches(
+    url: str, resource_type: str, method: str, status: int, body: bytes
+) -> None:
+    holder: list[MagicMock] = []
+
+    async def reply() -> None:
+        await _emit_media_fetch(
+            holder[0], body, url=url, resource_type=resource_type, method=method, status=status
+        )
+
+    page = fake_page([FakeItem("4K", on_click=reply)])
+    holder.append(page)
+
+    with pytest.raises(TransportTimeoutError):
+        await _run(page, resolution=TargetResolution.RES_4K, timeout_s=0.1)
+
+
+async def test_migrated_upscale_ignores_evicted_media_fetch_without_leaking_token() -> None:
+    holder: list[MagicMock] = []
+
+    async def reply() -> None:
+        await _emit_media_fetch(
+            holder[0],
+            RuntimeError("evicted https://flow.google.com/asb/secret-token-xyz"),
+        )
+
+    page = fake_page([FakeItem("4K", on_click=reply)])
+    holder.append(page)
+
+    with (
+        structlog.testing.capture_logs() as logs,
+        pytest.raises(TransportTimeoutError),
+    ):
+        await _run(page, resolution=TargetResolution.RES_4K, timeout_s=0.1)
+
+    serialized = json.dumps(logs)
+    assert "secret-token-xyz" not in serialized
+    assert "/asb/" not in serialized
+
+
+async def test_migrated_upscale_lcey2c_waf_refusal_wins_over_asb_fetch() -> None:
+    reasons = ["PUBLIC_ERROR_UNUSUAL_ACTIVITY"]
+    status = [7, None, [["type.googleapis.com/google.rpc.ErrorInfo", reasons]]]
+    rpc_body = ")]}'\n\n1234\n" + json.dumps([["wrb.fr", "LcEY2c", None, None, None, status]])
+    holder: list[MagicMock] = []
+
+    async def reply() -> None:
+        await emit_response(holder[0], rpc_body, rpcid="LcEY2c")
+        await _emit_media_fetch(holder[0], png_bytes(3504, 4672))
+
+    page = fake_page([FakeItem("4K", on_click=reply)])
+    holder.append(page)
+
+    with pytest.raises(WafRejectionError, match="PUBLIC_ERROR_UNUSUAL_ACTIVITY") as exc_info:
+        await _run(page, resolution=TargetResolution.RES_4K)
+    assert exc_info.value.route == "batchexecute:LcEY2c"
+
+
+async def test_install_capture_hooks_sniffs_octet_stream_magic_bytes() -> None:
+    page = fake_page([FakeItem("4K")])
+    with pytest.raises(TransportTimeoutError):
+        await _run(page, resolution=TargetResolution.RES_4K, timeout_s=0.01)
+
+    install_calls = [
+        c
+        for c in page.evaluate.await_args_list
+        if "window._gflowOrigCreateObjectURL = URL.createObjectURL" in str(c.args[0])
+    ]
+    assert len(install_calls) == 1
+    script = install_calls[0].args[0]
+    assert install_calls[0].args[1] == "image"
+    assert "octet-stream" in script
+    assert "blob.size > 10000" in script
+    assert "0x89" in script and "0x50" in script and "0x4e" in script and "0x47" in script
+    assert "0xff" in script and "0xd8" in script
+    assert "0x66" in script and "0x74" in script and "0x79" in script and "0x70" in script
+    assert "blob.slice(0, headLen).arrayBuffer()" in script
+    assert "if (!window._capturing) return;" in script

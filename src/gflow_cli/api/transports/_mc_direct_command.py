@@ -93,6 +93,15 @@ ADD_TRIGGER_ANY = f"{PROMPT_BOX_ADD}, {EMPTY_CHIP}"
 POPOVER_UPLOAD_BUTTON = (
     f"{OVERLAY} {PICKER} button.sidebar-upload-btn:has(mat-icon:text-is('upload'))"
 )
+#: Click-intercepting backdrop of Flow's in-project walkthrough tooltip overlay.
+WALKTHROUGH_SHIELD = ".cdk-overlay-container .walkthrough-click-shield"
+_WALKTHROUGH_DISMISS_SELECTORS = (
+    ".cdk-overlay-container .walkthrough-actions button.flow-button-transparent",
+    '.cdk-overlay-container [class*="walkthrough"] button.flow-button-transparent',
+    ".cdk-overlay-container button:has(mat-icon:text-is('close'))",
+)
+_WALKTHROUGH_FALLBACK_BUTTON = ".cdk-overlay-container .walkthrough-actions button"
+_WALKTHROUGH_TIMEOUT_MS = 2_000
 
 DIRECT_COMMAND_WAIT_MS = 5_000
 
@@ -248,6 +257,50 @@ async def ensure_direct_command(page: Page, command: DirectCommandLigature) -> b
     return True
 
 
+async def _wait_shield_hidden(shield: Any) -> bool:
+    with contextlib.suppress(Exception):
+        await shield.wait_for(state="hidden", timeout=_WALKTHROUGH_TIMEOUT_MS)
+    return not await _safe_visible(shield)
+
+
+async def dismiss_walkthrough_overlay(page: Page) -> bool:
+    """Dismiss Flow's walkthrough click-shield overlay if it is visible.
+
+    Returns ``True`` when a visible shield is confirmed hidden afterwards, else ``False``.
+    """
+    shield = page.locator(WALKTHROUGH_SHIELD).first
+    if not await _safe_count(shield) or not await _safe_visible(shield):
+        return False
+    for selector in _WALKTHROUGH_DISMISS_SELECTORS:
+        btn = page.locator(selector).first
+        if not await _safe_count(btn) or not await _safe_visible(btn):
+            continue
+        clicked = False
+        with contextlib.suppress(Exception):
+            await btn.click(timeout=_WALKTHROUGH_TIMEOUT_MS)
+            clicked = True
+        if not await _safe_visible(shield) or (clicked and await _wait_shield_hidden(shield)):
+            log.info("migrated.walkthrough_overlay_dismissed", via="button")
+            return True
+    pressed = False
+    with contextlib.suppress(Exception):
+        await page.keyboard.press("Escape")
+        pressed = True
+    if not await _safe_visible(shield) or (pressed and await _wait_shield_hidden(shield)):
+        log.info("migrated.walkthrough_overlay_dismissed", via="escape")
+        return True
+    fallback = page.locator(_WALKTHROUGH_FALLBACK_BUTTON).last
+    if await _safe_count(fallback) and await _safe_visible(fallback):
+        clicked = False
+        with contextlib.suppress(Exception):
+            await fallback.click(timeout=_WALKTHROUGH_TIMEOUT_MS)
+            clicked = True
+        if not await _safe_visible(shield) or (clicked and await _wait_shield_hidden(shield)):
+            log.info("migrated.walkthrough_overlay_dismissed", via="fallback_button")
+            return True
+    return False
+
+
 async def _popover_add_trigger(page: Page) -> Any:
     """The visible prompt-box ``+``, else an empty frame chip, else ``None``."""
     prompt_add = page.locator(PROMPT_BOX_ADD).first
@@ -278,7 +331,20 @@ async def _open_popover_upload_chooser(page: Page) -> Any:
                 "(host=migrated)"
             ),
         )
-    await opener.click(timeout=DIRECT_COMMAND_WAIT_MS)
+    await dismiss_walkthrough_overlay(page)
+    try:
+        await opener.click(timeout=DIRECT_COMMAND_WAIT_MS)
+    except (TimeoutError, *engine_timeout_errors()):
+        await dismiss_walkthrough_overlay(page)
+        try:
+            await opener.click(timeout=DIRECT_COMMAND_WAIT_MS)
+        except (TimeoutError, *engine_timeout_errors()) as exc:
+            raise UiSelectorDriftError(
+                detail=(
+                    "migrated host: the prompt-box/frame upload trigger did not accept a "
+                    f"click on {safe_page_url(page.url)} (host=migrated)"
+                ),
+            ) from exc
     upload_btn = page.locator(POPOVER_UPLOAD_BUTTON).first
     try:
         await upload_btn.wait_for(state="visible", timeout=int(FRAME_PICKER_OPEN_S * 1000))
@@ -316,6 +382,8 @@ async def open_upload_chooser(page: Page) -> tuple[Any, bool]:
         return await _open_popover_upload_chooser(page), True
     add = page.locator(TOOLBAR_ADD).first
     if not await _safe_count(add):
+        if await _popover_add_trigger(page) is not None:
+            return await _open_popover_upload_chooser(page), True
         raise UiSelectorDriftError(
             detail=(
                 "migrated host: the toolbar add button (mat-icon 'add' outside "

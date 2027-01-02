@@ -179,15 +179,7 @@ class ImageGenerationMixin(CharacterGenerationMixin):
             composer = MigratedComposer()
             try:
                 with nothing_submitted():  # #1320: an upload is never a billed generation
-                    if (
-                        await composer.ensure_editor_for(page, project_id, needs_classic=True)
-                        == "agent_only"
-                    ):
-                        from gflow_cli.api.transports import (  # noqa: PLC0415
-                            agent_only_composer as agent,
-                        )
-
-                        raise agent.refuse_unported("image-to-image")
+                    await composer.ensure_upload_surface(page, project_id)
                     media_id, display_name = await composer.upload(page, project_id, path)
             except Exception:
                 # Same failure discipline as image generation (#792): keep the page for

@@ -31,15 +31,19 @@ from gflow_cli.api.transports._mc_common import (
     COOKIE_BAR_REJECT,
     DIALOG,
     DIALOG_CLOSE,
+    EMPTY_CHIP,
     MIGRATED_PROJECT_URL,
     MIGRATED_SETTINGS_CONTRACT,
     READY_ANCHOR,
+    TOOLBAR_ADD,
     ComposerKind,
     _recovery_detail,
     guard_promo,
     is_at,
 )
 from gflow_cli.api.transports._mc_direct_command import (
+    PROMPT_BOX_ADD,
+    dismiss_walkthrough_overlay,
     ensure_direct_command,
     is_direct_command_surface,
     require_agent_centric_opt_in,
@@ -95,6 +99,51 @@ class EditorGateMixin(AgentModeMixin):
         return f"{detail} [contract={MIGRATED_SETTINGS_CONTRACT}]"
 
     # --- readiness ------------------------------------------------------------
+
+    async def ensure_upload_surface(
+        self, page: Page, project_id: str, *, timeout_s: float = 30.0
+    ) -> None:
+        """Land on ``flow.google.com/project/<id>`` and wait for any upload trigger.
+
+        Unlike :meth:`ensure_editor_for`, uploads never invoke agent chat or read the
+        classic settings trigger, so neither ``GFLOW_CLI_AGENT_CENTRIC_COMPOSER`` nor the
+        ``agent_only`` composer blocks them.
+        """
+        target = MIGRATED_PROJECT_URL.format(project_id=project_id)
+        if not is_at(getattr(page, "url", ""), target):
+            log.info("migrated.navigate", url=target)
+            await goto_migrated(
+                page,
+                target,
+                at="migrated.ensure_upload_surface",
+                page_label=f"flow.google.com's project page ({project_id})",
+                no_write_note="This request submitted nothing.",
+            )
+        await self._dismiss_dialog(page)
+        await self._dismiss_cookie_bar(page)
+        await dismiss_walkthrough_overlay(page)
+        selectors = f"{PROMPT_BOX_ADD}, {TOOLBAR_ADD}, {EMPTY_CHIP}, {READY_ANCHOR}"
+        trigger = (
+            page.locator(PROMPT_BOX_ADD)
+            .or_(page.locator(TOOLBAR_ADD))
+            .or_(page.locator(EMPTY_CHIP))
+            .or_(page.locator(READY_ANCHOR))
+            .filter(visible=True)
+            .first
+        )
+        try:
+            await trigger.wait_for(state="visible", timeout=int(timeout_s * 1000))
+        except Exception as exc:
+            await raise_if_known_landing(
+                page, requested=target, at="migrated.ensure_upload_surface"
+            )
+            raise UiSelectorDriftError(
+                detail=(
+                    f"migrated host: no upload trigger ({selectors}) became visible within "
+                    f"{timeout_s:.0f}s on {safe_page_url(page.url)} (host=migrated): {exc}"
+                ),
+            ) from exc
+        log.info("migrated.upload_surface_ready", url=safe_page_url(page.url))
 
     async def ensure_editor_for(
         self, page: Page, project_id: str, *, needs_classic: bool

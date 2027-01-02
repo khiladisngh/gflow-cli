@@ -11,6 +11,7 @@ import asyncio
 import base64
 import re
 from typing import TYPE_CHECKING, Any, cast
+from urllib.parse import urlsplit
 
 import structlog
 
@@ -53,9 +54,12 @@ _MIN_LONG_EDGE = {"2K": 2000, "4K": 3000, "8K": 6000}
 #: What the download menu's 2K/4K click may send: ``LcEY2c`` since 2026-12-12 (#559), whose
 #: reply is a media record. Its image reaches gflow through the page's blob; a refusal does not.
 _UI_UPSCALE_RPCIDS = (UPSCALE_RPCID, "LcEY2c")
-_DEFAULT_TIMEOUT_S = 90.0
+_DEFAULT_TIMEOUT_S = 120.0
 _MENU_TIMEOUT_MS = 5_000
 _ITEM_SETTLE_MS = 1_500
+_GOOGLE_LH_HOST_RE = re.compile(
+    r"^lh[a-z0-9-]*\.(?:googleusercontent|google)\.com$", re.IGNORECASE
+)
 
 # The download button in the image / video detail view (icon ligature, not a label).
 DOWNLOAD_BUTTON_SELECTOR = (
@@ -378,31 +382,97 @@ def check_upscaled_image_size(data: bytes, scale: str) -> None:
     )
 
 
+def _is_media_download_url(url: str) -> bool:
+    """True for Flow/Google media download endpoints that may carry upscaled bytes."""
+    try:
+        parts = urlsplit(url)
+    except ValueError:
+        return False
+    if parts.scheme not in ("http", "https"):
+        return False
+    host = (parts.hostname or "").lower()
+    if host in ("flow.google.com", "flow-content.google", "storage.googleapis.com"):
+        return True
+    if host.endswith((".flow-content.google", ".googleusercontent.com")):
+        return True
+    if _GOOGLE_LH_HOST_RE.fullmatch(host):
+        return True
+    return "/asb/" in parts.path and (
+        host.endswith(".google.com")
+        or host.endswith(".googleusercontent.com")
+        or host.endswith(".googleapis.com")
+    )
+
+
+def _is_candidate_media_fetch(response: Response, url: str) -> bool:
+    """True for GET 200 fetch/xhr responses from Flow/Google media download hosts."""
+    if not _is_media_download_url(url):
+        return False
+    req = getattr(response, "request", None)
+    method = str(getattr(req, "method", "GET") or "GET").upper()
+    rtype = str(getattr(req, "resource_type", "") or "").lower()
+    status = getattr(response, "status", 200)
+    return method == "GET" and status == 200 and rtype in ("fetch", "xhr")
+
+
 def _sprcad_listener(
     found_b64: asyncio.Future[str], scale: str
 ) -> Callable[[Response], Awaitable[None]]:
     """A response listener that settles ``found_b64`` from an upscale reply: image or refusal.
 
-    An unreadable body is skipped, not a failure: Chrome evicted it on 6 of 12 measured
+    Handles both ``batchexecute`` upscale RPCs (``SPrCad`` base64 bytes and ``SPrCad``/
+    ``LcEY2c`` refusals) and post-click ``GET`` ``fetch``/``xhr`` media downloads triggered
+    by ``LcEY2c``. Unreadable bodies are skipped: Chrome evicted them on 6 of 12 measured
     upscales, and the page's own blob still carried the image (#1027).
     """
 
     async def on_response(response: Response) -> None:
         url = response.url
-        if "batchexecute" not in url or not set(url_rpcids(url)) & set(_UI_UPSCALE_RPCIDS):
+        if "batchexecute" in url:
+            if not set(url_rpcids(url)) & set(_UI_UPSCALE_RPCIDS):
+                return
+            try:
+                text = await response.text()
+            except Exception as exc:  # noqa: BLE001 - evicted body (Network.getResponseBody)
+                log.debug("migrated_upscale.body_unreadable", error=str(exc))
+                return
+            try:
+                b64_val = _sprcad_b64(text, scale)
+            except (WireFormatError, WafRejectionError) as exc:
+                settle_exception(found_b64, exc)
+                return
+            if b64_val and not found_b64.done():
+                found_b64.set_result(b64_val)
+            return
+
+        if found_b64.done() or not _is_candidate_media_fetch(response, url):
             return
         try:
-            text = await response.text()
+            body = await response.body()
         except Exception as exc:  # noqa: BLE001 - evicted body (Network.getResponseBody)
-            log.debug("migrated_upscale.body_unreadable", error=str(exc))
+            log.debug("migrated_upscale.fetch_body_unreadable", error_class=type(exc).__name__)
             return
-        try:
-            b64_val = _sprcad_b64(text, scale)
-        except (WireFormatError, WafRejectionError) as exc:
-            settle_exception(found_b64, exc)
+        if not isinstance(body, bytes) or found_b64.done():
             return
-        if b64_val and not found_b64.done():
-            found_b64.set_result(b64_val)
+        if extension_from_magic(body) not in (".jpg", ".png"):
+            return
+        dims = image_dimensions(body)
+        min_edge = _MIN_LONG_EDGE.get(scale.upper())
+        if dims is None or min_edge is None or max(dims) < min_edge:
+            log.debug(
+                "migrated_upscale.fetch_ignored_size",
+                scale=scale.upper(),
+                dims=f"{dims[0]}x{dims[1]}" if dims else "unreadable",
+                bytes=len(body),
+            )
+            return
+        log.info(
+            "migrated_upscale.fetch_captured",
+            scale=scale.upper(),
+            bytes=len(body),
+            dims=f"{dims[0]}x{dims[1]}",
+        )
+        found_b64.set_result(base64.b64encode(body).decode("ascii"))
 
     return on_response
 
@@ -411,7 +481,8 @@ async def install_capture_hooks(page: Page, expected_type: str) -> None:
     """Keep the blob Flow hands to its download link, and stop the link reaching Downloads.
 
     The page reads the reply with ``fetch``, so the blob survives when Chrome evicts the
-    DevTools copy of the body (#1027). ``expected_type`` is matched against the blob MIME.
+    DevTools copy of the body (#1027). ``expected_type`` is matched against the blob MIME,
+    with magic-byte sniffing for large blobs with empty or ``application/octet-stream`` MIME.
     """
     await page.evaluate(
         """(expected) => {
@@ -420,16 +491,50 @@ async def install_capture_hooks(page: Page, expected_type: str) -> None:
             window._gflowOrigCreateObjectURL = URL.createObjectURL;
             window._gflowOrigAnchorClick = HTMLAnchorElement.prototype.click;
 
+            const captureBlob = (blob) => {
+                const reader = new FileReader();
+                reader.onloadend = function() {
+                    if (!window._capturing) return;  // a late read from a finished run
+                    const result = typeof reader.result === 'string' ? reader.result : '';
+                    const idx = result.indexOf(',');
+                    if (idx !== -1) {
+                        window._gflowCapturedBase64 = result.slice(idx + 1);
+                    }
+                };
+                reader.readAsDataURL(blob);
+            };
+
             URL.createObjectURL = function(blob) {
                 if (window._capturing && blob && blob.size > 1000) {
                     const mime = (blob.type || '').toLowerCase();
                     if (mime.includes(expected) || (expected === 'video' && mime.includes('mp4'))) {
-                        const reader = new FileReader();
-                        reader.onloadend = function() {
-                            if (!window._capturing) return;  // a late read from a finished run
-                            window._gflowCapturedBase64 = reader.result.split(',')[1];
-                        };
-                        reader.readAsDataURL(blob);
+                        captureBlob(blob);
+                    } else if (
+                        (expected === 'image' || expected === 'video') &&
+                        (!mime || mime.includes('octet-stream')) &&
+                        blob.size > 10000 &&
+                        typeof blob.slice === 'function'
+                    ) {
+                        const headLen = expected === 'video' ? 8 : 4;
+                        blob.slice(0, headLen).arrayBuffer().then((buf) => {
+                            if (!window._capturing) return;  // stopped before slice resolved
+                            const h = new Uint8Array(buf);
+                            const isPng =
+                                h.length >= 4 &&
+                                h[0] === 0x89 && h[1] === 0x50 && h[2] === 0x4e && h[3] === 0x47;
+                            const isJpeg =
+                                h.length >= 3 &&
+                                h[0] === 0xff && h[1] === 0xd8 && h[2] === 0xff;
+                            const isMp4 =
+                                h.length >= 8 &&
+                                h[4] === 0x66 && h[5] === 0x74 && h[6] === 0x79 && h[7] === 0x70;
+                            if (
+                                (expected === 'image' && (isPng || isJpeg)) ||
+                                (expected === 'video' && isMp4)
+                            ) {
+                                captureBlob(blob);
+                            }
+                        }).catch(() => {});
                     }
                 }
                 return window._gflowOrigCreateObjectURL.call(URL, blob);
