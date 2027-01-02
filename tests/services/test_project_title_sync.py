@@ -420,6 +420,7 @@ _ERROR_FOR_REASON: dict[WireFallbackReason, type[Exception]] = {
     WireFallbackReason.UNEXPECTED: WireFormatError,
     WireFallbackReason.PROXY_CONFIGURED: ConfigurationError,
     WireFallbackReason.DISABLED: ConfigurationError,
+    WireFallbackReason.UI_AUTOMATION: ConfigurationError,
     WireFallbackReason.ACCOUNT_MISMATCH: FlowAccountChooserError,
 }
 
@@ -428,7 +429,10 @@ def test_every_unavailable_reason_has_a_decided_error_class() -> None:
     assert set(_ERROR_FOR_REASON) == set(WireFallbackReason)
 
 
-@pytest.mark.parametrize(("reason", "error"), list(_ERROR_FOR_REASON.items()))
+@pytest.mark.parametrize(
+    ("reason", "error"),
+    [p for p in _ERROR_FOR_REASON.items() if p[0] is not WireFallbackReason.UI_AUTOMATION],
+)
 async def test_an_unavailable_direct_read_maps_to_a_typed_error_that_charged_nothing(
     repo: DataRepository,
     tmp_path: Path,
@@ -548,7 +552,10 @@ async def test_the_contents_reader_returns_the_wire_frame(
     assert seen == [(tmp_path, "p1")]
 
 
-@pytest.mark.parametrize(("reason", "error"), list(_ERROR_FOR_REASON.items()))
+@pytest.mark.parametrize(
+    ("reason", "error"),
+    [p for p in _ERROR_FOR_REASON.items() if p[0] is not WireFallbackReason.UI_AUTOMATION],
+)
 async def test_an_unavailable_contents_read_maps_to_a_typed_error_that_charged_nothing(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -621,3 +628,47 @@ async def test_an_unavailable_contents_read_names_that_read_and_keeps_earlier_wr
         await sync.read_project_contents_from_flow(tmp_path, "p1", wire_reads=True)
     assert "project contents" in exc.value.detail
     assert "nothing changed" not in exc.value.detail
+
+
+async def test_contents_read_falls_back_to_page_rpc_under_ui_automation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from unittest.mock import AsyncMock, MagicMock, patch
+
+    from gflow_cli.services.catalog_sync import ProjectGone
+
+    async def _ui_auto(*_a: object, **_k: object) -> object:
+        raise WireReadUnavailable(WireFallbackReason.UI_AUTOMATION)
+
+    monkeypatch.setattr(sync.flow_wire, "read_project_contents", _ui_auto)
+
+    fake_page = object()
+    fake_client = MagicMock()
+    fake_client.__aenter__ = AsyncMock(return_value=fake_client)
+    fake_client.__aexit__ = AsyncMock(return_value=None)
+    fake_client._checkout_page = AsyncMock(return_value=fake_page)  # noqa: SLF001
+    fake_client._checkin_page = MagicMock()  # noqa: SLF001
+
+    with (
+        patch("gflow_cli.api.client.FlowApiClient", return_value=fake_client),
+        patch(
+            "gflow_cli.api.transports._lumen_wire.page_rpc",
+            AsyncMock(return_value=[None, [], []]),
+        ) as page_rpc_mock,
+    ):
+        frame = await sync.read_project_contents_from_flow(tmp_path, "p1", wire_reads=True)
+
+    assert frame == [None, [], []]
+    page_rpc_mock.assert_awaited_once()
+    assert page_rpc_mock.await_args.args[1] == "Zzl0ze"
+    fake_client._checkin_page.assert_called_once_with(fake_page)  # noqa: SLF001
+
+    with (
+        patch("gflow_cli.api.client.FlowApiClient", return_value=fake_client),
+        patch(
+            "gflow_cli.api.transports._lumen_wire.page_rpc",
+            AsyncMock(side_effect=FlowApiError("gone", status=404, code=5, route="Zzl0ze")),
+        ),
+        pytest.raises(ProjectGone),
+    ):
+        await sync.read_project_contents_from_flow(tmp_path, "p1", wire_reads=True)

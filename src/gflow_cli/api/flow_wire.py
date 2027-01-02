@@ -41,6 +41,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import re
 import secrets
 import sys
@@ -165,6 +166,7 @@ class WireFallbackReason(StrEnum):
     #: A failed ``gflow auth login --account`` marked the profile (#773); the client refuses it.
     ACCOUNT_MISMATCH = "account_mismatch"
     DISABLED = "disabled"
+    UI_AUTOMATION = "ui_automation"
     UNEXPECTED = "unexpected"
 
 
@@ -176,6 +178,7 @@ _PRE_RESPONSE_REASONS = frozenset(
         WireFallbackReason.NETWORK,
         WireFallbackReason.ACCOUNT_MISMATCH,
         WireFallbackReason.DISABLED,
+        WireFallbackReason.UI_AUTOMATION,
         WireFallbackReason.UNEXPECTED,
     }
 )
@@ -535,10 +538,18 @@ async def _execute_direct_rpc(
     total_s: float | None = None,
 ) -> tuple[httpx.Response, float]:
     require_in_home(profile_dir)  # before anything reads the profile (row 19)
+    resolved_settings = settings or get_settings()
+    env_transport = os.environ.get("GFLOW_CLI_TRANSPORT", "").strip().lower()
+    if env_transport == "ui_automation" or (
+        not env_transport
+        and str(getattr(resolved_settings, "transport", None) or "").strip().lower()
+        == "ui_automation"
+    ):
+        raise WireReadUnavailable(WireFallbackReason.UI_AUTOMATION)
     if (profile_dir / ACCOUNT_MISMATCH_FILE).is_file():
         raise WireReadUnavailable(WireFallbackReason.ACCOUNT_MISMATCH)
     _gate(profile_dir, rpcid)
-    if _proxy_configured(settings or get_settings()):
+    if _proxy_configured(resolved_settings):
         raise WireReadUnavailable(WireFallbackReason.PROXY_CONFIGURED)
     if (ua := _user_agent(profile_dir)) is None:
         raise WireReadUnavailable(WireFallbackReason.NO_CHROME_VERSION)

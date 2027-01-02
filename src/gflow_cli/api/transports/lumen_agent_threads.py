@@ -1117,6 +1117,7 @@ async def get_agent_thread_detail_direct(
     thread_id: str,
     *,
     settings: Settings | None = None,
+    active_page: Any | None = None,
 ) -> AgentThreadDetail:
     """Read ``GN0Bre`` directly for a known ``thread_id`` without paginating ``mrlkwd``."""
     source_path = f"/project/{project_id}"
@@ -1129,6 +1130,9 @@ async def get_agent_thread_detail_direct(
             f"Agent thread {thread_id!r}",
         )
         return parse_thread_detail(project_id, raw)
+
+    if active_page is not None:
+        return await _exec(_make_page_caller(active_page))
 
     return await _run_with_fallback(
         profile_dir,

@@ -259,18 +259,64 @@ async def sync_titles_from_flow(
     if not wire_reads:
         raise _unavailable(WireFallbackReason.DISABLED)
 
+    client_cm: Any = None
+    client_obj: Any = None
+    page: Any = None
+
+    async def _ensure_page() -> Any:
+        nonlocal client_cm, client_obj, page
+        if page is None:
+            from gflow_cli.api.client import FlowApiClient
+
+            client_cm = FlowApiClient(profile_dir=profile_dir)
+            client_obj = await client_cm.__aenter__()
+            page = await client_obj._checkout_page()  # noqa: SLF001
+        return page
+
     async def _read(token: str | None) -> object:
-        return await flow_wire.read_project_page(profile_dir, token)
+        try:
+            return await flow_wire.read_project_page(profile_dir, token)
+        except WireReadUnavailable as exc:
+            if exc.reason is not WireFallbackReason.UI_AUTOMATION:
+                raise
+            from gflow_cli.api.transports import _lumen_wire
+
+            p = await _ensure_page()
+            payload: list[Any] = [
+                "projects/*",
+                flow_wire.PROJECT_PAGE_SIZE,
+                token,
+                None,
+                None,
+                None,
+                [1],
+            ]
+            return await _lumen_wire.page_rpc(
+                p,
+                "UpteDb",
+                payload,
+                source_path="/",
+                at_label="project_titles.page",
+                is_write=False,
+            )
 
     with _typed_wire_errors(profile_dir, ROUTE):
-        return await sync_project_titles(
-            _read,
-            repo,
-            profile_name,
-            project_ids=project_ids,
-            dry_run=dry_run,
-            on_progress=on_progress,
-        )
+        try:
+            return await sync_project_titles(
+                _read,
+                repo,
+                profile_name,
+                project_ids=project_ids,
+                dry_run=dry_run,
+                on_progress=on_progress,
+            )
+        finally:
+            if client_cm is not None:
+                try:
+                    if page is not None and client_obj is not None:
+                        client_obj._checkin_page(page)  # noqa: SLF001
+                finally:
+                    await client_cm.__aexit__(None, None, None)
 
 
 async def read_project_contents_from_flow(
@@ -288,7 +334,29 @@ async def read_project_contents_from_flow(
         except WireReadUnavailable as exc:
             if set(exc.codes) == {_RPC_NOT_FOUND}:
                 raise ProjectGone(project_id) from None
-            raise
+            if exc.reason is not WireFallbackReason.UI_AUTOMATION:
+                raise
+            from gflow_cli.api.client import FlowApiClient
+            from gflow_cli.api.transports import _lumen_wire
+
+            async with FlowApiClient(profile_dir=profile_dir) as client:
+                page = await client._checkout_page()  # noqa: SLF001
+                try:
+                    try:
+                        return await _lumen_wire.page_rpc(
+                            page,
+                            "Zzl0ze",
+                            [f"projects/{project_id}", None, None, None, [1]],
+                            source_path=f"/project/{project_id}",
+                            at_label="project_contents.page",
+                            is_write=False,
+                        )
+                    except FlowApiError as page_exc:
+                        if page_exc.code == _RPC_NOT_FOUND:
+                            raise ProjectGone(project_id) from None
+                        raise
+                finally:
+                    client._checkin_page(page)  # noqa: SLF001
 
 
 @contextmanager

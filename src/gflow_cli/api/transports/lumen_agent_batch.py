@@ -43,6 +43,8 @@ from gflow_cli.errors import (
 )
 from gflow_cli.services import media_trash
 
+_DEFAULT_TRASH_MEDIA_SERVICE = media_trash.trash_media_service
+
 if TYPE_CHECKING:
     from collections.abc import Sequence
 
@@ -1082,6 +1084,7 @@ async def _download_matched_items(
     results: list[AgentBatchItemResult],
     *,
     settings: Settings,
+    active_page: Any | None = None,
 ) -> None:
     if request.out_dir is None:
         return
@@ -1103,6 +1106,7 @@ async def _download_matched_items(
             request.project_id,
             out=dest_hint,
             settings=settings,
+            active_page=active_page,
         )
         results[idx] = replace(
             res,
@@ -1117,6 +1121,7 @@ async def _rename_matched_items(
     results: list[AgentBatchItemResult],
     *,
     settings: Settings,
+    active_page: Any | None = None,
 ) -> None:
     if not request.rename_outputs:
         return
@@ -1131,6 +1136,7 @@ async def _rename_matched_items(
             request.project_id,
             target_title,
             settings=settings,
+            active_page=active_page,
         )
         results[idx] = replace(
             res,
@@ -1181,6 +1187,7 @@ async def _organize_matched_items(
     results: list[AgentBatchItemResult],
     *,
     settings: Settings,
+    active_page: Any | None = None,
 ) -> None:
     grouped: dict[str, list[int]] = {}
     for idx, res in enumerate(results):
@@ -1194,7 +1201,10 @@ async def _organize_matched_items(
 
     known = list(
         await lumen_collections.list_remote_collections(
-            profile_dir, request.project_id, settings=settings
+            profile_dir,
+            request.project_id,
+            settings=settings,
+            active_page=active_page,
         )
     )
     for col_ref, indices in grouped.items():
@@ -1207,6 +1217,7 @@ async def _organize_matched_items(
                 media_ids,
                 request.project_id,
                 settings=settings,
+                active_page=active_page,
             )
             col_id, col_name = moved.collection_id, moved.name
         else:
@@ -1224,6 +1235,7 @@ async def _organize_matched_items(
                 col_ref,
                 item_ids=media_ids,
                 settings=settings,
+                active_page=active_page,
             )
             known.append(created)
             col_id, col_name = created.collection_id, created.name
@@ -1234,18 +1246,29 @@ async def _organize_matched_items(
 async def _trash_unmatched_outputs(
     request: AgentBatchRequest,
     unmatched_outputs: Sequence[lumen_agent_threads.AgentGeneratedOutput],
+    *,
+    active_client: FlowApiClient | None = None,
 ) -> tuple[str, ...]:
     if not request.trash_unmatched or not unmatched_outputs:
         return ()
     trashed: list[str] = []
+    use_active = (
+        active_client is not None
+        and callable(getattr(active_client, "trash_media", None))
+        and media_trash.trash_media_service is _DEFAULT_TRASH_MEDIA_SERVICE
+    )
     for out in unmatched_outputs:
         target = out.workflow_id or out.media_id
-        await media_trash.trash_media_service(
-            target,
-            profile=request.profile_name,
-            project_id=request.project_id,
-            route="agent.batch.trash_unmatched",
-        )
+        if use_active:
+            assert active_client is not None
+            await active_client.trash_media(target, request.project_id)
+        else:
+            await media_trash.trash_media_service(
+                target,
+                profile=request.profile_name,
+                project_id=request.project_id,
+                route="agent.batch.trash_unmatched",
+            )
         trashed.append(out.media_id)
     return tuple(trashed)
 
@@ -1455,6 +1478,7 @@ async def _recover_thread_stragglers(
     existing: tuple[lumen_agent_threads.AgentGeneratedOutput, ...],
     seen_media_ids: set[str],
     settings: Settings,
+    active_page: Any | None = None,
     poll_delays: tuple[float, ...] | None = None,
 ) -> tuple[lumen_agent_threads.AgentGeneratedOutput, ...]:
     """Re-query ``GN0Bre`` directly when WebChannel closes before async images finish."""
@@ -1462,13 +1486,22 @@ async def _recover_thread_stragglers(
     collected = list(existing)
     if len(collected) >= expected_count or not delays:
         return tuple(collected)
+    fn = lumen_agent_threads.get_agent_thread_detail_direct
+    accepts_page = "active_page" in inspect.signature(fn).parameters
     for delay_s in delays:
         if delay_s > 0:
             await asyncio.sleep(delay_s)
         try:
-            detail = await lumen_agent_threads.get_agent_thread_detail_direct(
-                profile_dir, project_id, thread_id, settings=settings
-            )
+            if accepts_page and active_page is not None:
+                detail = await fn(
+                    profile_dir,
+                    project_id,
+                    thread_id,
+                    settings=settings,
+                    active_page=active_page,
+                )
+            else:
+                detail = await fn(profile_dir, project_id, thread_id, settings=settings)
         except Exception:
             break
         added = _collect_turn_stragglers(
@@ -1544,6 +1577,7 @@ async def _handle_turn_timeout(
     thread_ids: list[str],
     seen_media_ids: set[str],
     settings: Settings,
+    active_page: Any | None = None,
 ) -> tuple[str | None, list[lumen_agent_threads.AgentGeneratedOutput], str]:
     timed_out_tid = (exc.operation_id or active_thread_id or "").strip()
     if timed_out_tid and timed_out_tid not in thread_ids:
@@ -1559,6 +1593,7 @@ async def _handle_turn_timeout(
             existing=(),
             seen_media_ids=seen_media_ids,
             settings=settings,
+            active_page=active_page,
             poll_delays=(0.0,),
         )
     matched, failed_matched, unmatched = _match_chunk_with_failures(chunk, recovered)
@@ -1671,6 +1706,7 @@ async def _execute_batch_turns(
                 thread_ids=thread_ids,
                 seen_media_ids=seen_media_ids,
                 settings=settings,
+                active_page=active_page,
             )
             if not request.separate_threads:
                 active_thread_id = timed_out_tid
@@ -1701,6 +1737,7 @@ async def _execute_batch_turns(
                 existing=turn_outputs,
                 seen_media_ids=seen_media_ids,
                 settings=settings,
+                active_page=active_page,
             )
         matched, failed_matched, unmatched = _match_chunk_with_failures(chunk, turn_outputs)
         unmatched_all.extend(unmatched)
@@ -1741,6 +1778,9 @@ async def run_agent_batch(
         )
         for item in request.items
     ]
+    housekeeping_done = False
+    trash_done = False
+    trashed_ids: tuple[str, ...] = ()
     can_share_session = "active_client" in inspect.signature(lumen_agent_chat.say_agent).parameters
     if can_share_session and len(turn_plan) >= 1:
         async with FlowApiClient(profile_dir=profile_dir, settings=resolved_settings) as client:
@@ -1763,6 +1803,20 @@ async def run_agent_batch(
                     active_client=client,
                     active_page=page,
                 )
+                await _download_matched_items(
+                    profile_dir, request, results, settings=resolved_settings, active_page=page
+                )
+                await _rename_matched_items(
+                    profile_dir, request, results, settings=resolved_settings, active_page=page
+                )
+                await _organize_matched_items(
+                    profile_dir, request, results, settings=resolved_settings, active_page=page
+                )
+                housekeeping_done = True
+                trashed_ids = await _trash_unmatched_outputs(
+                    request, unmatched_all, active_client=client
+                )
+                trash_done = True
             finally:
                 client._checkin_page(page)  # noqa: SLF001  # pyright: ignore[reportPrivateUsage]
     else:
@@ -1784,10 +1838,12 @@ async def run_agent_batch(
             active_page=None,
         )
 
-    await _download_matched_items(profile_dir, request, results, settings=resolved_settings)
-    await _rename_matched_items(profile_dir, request, results, settings=resolved_settings)
-    await _organize_matched_items(profile_dir, request, results, settings=resolved_settings)
-    trashed_ids = await _trash_unmatched_outputs(request, unmatched_all)
+    if not housekeeping_done:
+        await _download_matched_items(profile_dir, request, results, settings=resolved_settings)
+        await _rename_matched_items(profile_dir, request, results, settings=resolved_settings)
+        await _organize_matched_items(profile_dir, request, results, settings=resolved_settings)
+    if not trash_done:
+        trashed_ids = await _trash_unmatched_outputs(request, unmatched_all)
 
     status, summary = _compute_summary_and_status(
         results, unmatched_all, trashed_ids, pending_perms

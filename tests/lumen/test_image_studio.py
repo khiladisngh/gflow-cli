@@ -1070,4 +1070,122 @@ class TestImageStudioCli:
         assert res.charged == "no"
 
 
+# This is made by Lumen.
+class TestUiAutomationNoDirectHttp:
+    async def test_active_client_helper_skips_httpx_under_ui_automation(
+        self, tmp_path: Path
+    ) -> None:
+        from gflow_cli.config import Settings
+
+        fake_page = MagicMock()
+        fake_client = MagicMock()
+        fake_client.transport = MagicMock(_page=fake_page)
+        fake_client.settings = Settings(
+            gflow_home=tmp_path / "home", transport="ui_automation"
+        )
+
+        async def _direct_boom(_hc: Any, _headers: dict[str, str]) -> str:
+            raise AssertionError("direct_fn / httpx must NOT run under UI_AUTOMATION")
+
+        async def _page_ok(p: Any) -> str:
+            assert p is fake_page
+            return "ok-from-page"
+
+        with patch.object(mod, "_client", side_effect=AssertionError("_client must not open")):
+            res = await mod._run_with_client_or_fallback(  # noqa: SLF001
+                tmp_path,
+                active_client=fake_client,
+                settings=fake_client.settings,
+                direct_fn=_direct_boom,
+                page_fn=_page_ok,
+                op_name="test_ui_auto",
+            )
+        assert res == "ok-from-page"
+
+    async def test_hidden_upload_and_studio_ogiz0b_use_page_fetch_under_ui_automation(
+        self, tmp_path: Path
+    ) -> None:
+        from gflow_cli.config import Settings
+
+        fake_page = MagicMock()
+        eval_calls: list[dict[str, Any]] = []
+
+        async def _fake_eval(script: str, arg: dict[str, Any]) -> dict[str, Any]:
+            assert script == mod._lumen_wire.EVAL_FETCH_JS  # noqa: SLF001
+            eval_calls.append(arg)
+            if "rpcids=maseQ" in arg["url"]:
+                return {"status": 200, "text": f')]}}\'\n[["wrb.fr","maseQ","[\\"{_MEDIA_A}\\"]"]]'}
+            inner = [
+                [
+                    [
+                        _MEDIA_B,
+                        _PID,
+                        _WF_A,
+                        None,
+                        None,
+                        [[1700000000]],
+                        [[None] * 13 + [_SIGNED_URL], None, [512, 512]],
+                    ]
+                ]
+            ]
+            wrb = json.dumps([["wrb.fr", "ogiZ0b", json.dumps(inner)]])
+            return {"status": 200, "text": f')]}}\'\n{wrb}'}
+
+        fake_page.evaluate = AsyncMock(side_effect=_fake_eval)
+        fake_tokens = MagicMock()
+        fake_tokens.mint = AsyncMock(return_value="tok-recap")
+        fake_client = MagicMock()
+        fake_client.settings = Settings(
+            gflow_home=tmp_path / "home", transport="ui_automation"
+        )
+        fake_client.transport = MagicMock(_page=fake_page)
+
+        with (
+            patch.object(mod, "_client", side_effect=AssertionError("_client must not open")),
+            patch.object(mod, "_client_mint_handles", return_value=(fake_page, fake_tokens)),
+            patch.object(
+                mod._lumen_wire,  # noqa: SLF001
+                "page_tokens",
+                AsyncMock(return_value=("at-tok", "fsid-1", "bl-1")),
+            ),
+            patch.object(
+                mod,
+                "ogiz0b_reply_images",
+                return_value=[
+                    GeneratedImage(
+                        media_name=_MEDIA_B,
+                        workflow_id=_WF_A,
+                        seed=7,
+                        prompt="p",
+                        model_name_type=None,
+                        aspect_ratio="IMAGE_ASPECT_RATIO_SQUARE",
+                        fife_url=_SIGNED_URL,
+                        dimensions=(512, 512),
+                    )
+                ],
+            ),
+        ):
+            up = await mod._post_hidden_upload(  # noqa: SLF001
+                fake_client,
+                profile_dir=tmp_path,
+                project_id=_PID,
+                image_bytes=_make_png(8, 8),
+                display_name="mask.png",
+            )
+            assert up.name == _MEDIA_A
+            imgs = await mod._send_studio_ogiz0b(  # noqa: SLF001
+                fake_client,
+                profile_dir=tmp_path,
+                project_id=_PID,
+                prompt="make blue",
+                model=Model.BELUGA_THINKING_MED,
+                aspect=Aspect.SQUARE,
+                count=1,
+            )
+            assert len(imgs) == 1 and imgs[0].media_name == _MEDIA_B
+        assert len(eval_calls) == 2
+        assert "rpcids=maseQ" in eval_calls[0]["url"]
+        assert "rpcids=ogiZ0b" in eval_calls[1]["url"]
+
+
 # This is made by Lumen. (end)

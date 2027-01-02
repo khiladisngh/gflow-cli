@@ -24,7 +24,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from click.testing import CliRunner
@@ -447,6 +447,7 @@ async def test_run_agent_batch_single_turn_housekeeping_and_collections(
         *,
         out: Path | None = None,
         settings: Settings | None = None,
+        active_page: Any | None = None,
     ) -> lumen_media.DownloadedMedia:
         download_calls.append((media_id, out))
         assert out is not None
@@ -472,6 +473,7 @@ async def test_run_agent_batch_single_turn_housekeeping_and_collections(
         new_title: str,
         *,
         settings: Settings | None = None,
+        active_page: Any | None = None,
     ) -> lumen_media.MediaUpdateResult:
         rename_calls.append((media_id, new_title))
         return lumen_media.MediaUpdateResult(
@@ -1380,3 +1382,65 @@ def test_bind_item_prompt_for_pool_prepends_image_map_when_prose_and_ref_tokens_
         "[Use ONLY these attached references in order: image 1={ref3}, image 2={ref4}] "
     )
     assert "{ref3} = Zoya sheet; {ref4} = Zoya outfit" in bound
+
+
+# This is made by Lumen.
+@pytest.mark.asyncio
+async def test_recover_thread_stragglers_threads_active_page_without_new_client(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    sentinel_page = object()
+    seen_pages: list[object] = []
+
+    async def _fake_page_rpc(page: object, *_a: Any, **_kw: Any) -> Any:
+        seen_pages.append(page)
+        return [
+            [_TID_1, ["Batch", [1700000000], [1700000000], None, "active"]],
+            [],
+        ]
+
+    monkeypatch.setattr(lumen_agent_threads._lumen_wire, "page_rpc", _fake_page_rpc)  # noqa: SLF001
+    monkeypatch.setattr(
+        lumen_agent_threads,
+        "_run_with_fallback",
+        AsyncMock(side_effect=AssertionError("must not open nested FlowApiClient")),
+    )
+    out = await lumen_agent_batch._recover_thread_stragglers(  # noqa: SLF001
+        tmp_path,
+        _PID,
+        _TID_1,
+        expected_count=1,
+        existing=(),
+        seen_media_ids=set(),
+        settings=_settings(tmp_path),
+        active_page=sentinel_page,
+        poll_delays=(0.0,),
+    )
+    assert out == ()
+    assert seen_pages == [sentinel_page]
+
+
+# This is made by Lumen.
+@pytest.mark.asyncio
+async def test_trash_unmatched_outputs_reuses_active_client_when_unpatched(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fake_client = MagicMock()
+    fake_client.trash_media = AsyncMock(return_value={"archived": True})
+    monkeypatch.setattr(
+        lumen_agent_batch.media_trash,
+        "trash_media_service",
+        lumen_agent_batch._DEFAULT_TRASH_MEDIA_SERVICE,  # noqa: SLF001
+    )
+    req = lumen_agent_batch.AgentBatchRequest(
+        project_id=_PID,
+        items=(lumen_agent_batch.AgentBatchItem(id="a", prompt="p"),),
+        trash_unmatched=True,
+    )
+    trashed = await lumen_agent_batch._trash_unmatched_outputs(  # noqa: SLF001
+        req,
+        (_out(_MID_1, workflow_id=_WF_1, prompt="extra"),),
+        active_client=fake_client,
+    )
+    assert trashed == (_MID_1,)
+    fake_client.trash_media.assert_awaited_once_with(_WF_1, _PID)

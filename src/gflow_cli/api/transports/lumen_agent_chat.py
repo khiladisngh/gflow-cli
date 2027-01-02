@@ -36,6 +36,8 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
+import random
 import re
 import time
 import uuid
@@ -1678,6 +1680,25 @@ def _collect_download_media_ids(
     return ordered
 
 
+async def _warm_human_interaction(page: Page) -> None:
+    """Perform natural pointer movement and settle dwell before reCAPTCHA minting."""
+    if os.environ.get("GFLOW_CLI_SKIP_HUMAN_WARMUP") == "1":
+        return
+    mouse = getattr(page, "mouse", None)
+    if mouse is None or not hasattr(mouse, "move"):
+        return
+    try:
+        moves = random.randint(2, 3)  # noqa: S311
+        for _ in range(moves):
+            x = random.randint(240, 1040)  # noqa: S311
+            y = random.randint(160, 560)  # noqa: S311
+            await mouse.move(x, y, steps=random.randint(8, 14))  # noqa: S311
+            await asyncio.sleep(random.uniform(0.2, 0.45))  # noqa: S311
+        await asyncio.sleep(random.uniform(1.0, 2.0))  # noqa: S311
+    except Exception as exc:  # noqa: BLE001 - warmup must never fail a generation turn
+        log.debug("lumen.agent_chat.human_warmup_skipped", error=type(exc).__name__)
+
+
 async def _mint_chat_token(page: Page) -> str:
     minter = TokenMinter(page, mint_evaluate_kwargs=mint_evaluate_kwargs())
     deadline = time.monotonic() + _PAGE_READY_TIMEOUT_S
@@ -1827,6 +1848,7 @@ async def _execute_turn_on_page(
     else:
         thread_id, turn_number = str(uuid.uuid4()), 1
 
+    await _warm_human_interaction(page)
     recaptcha_token = await _mint_chat_token(page)
     auth_header = await _build_sapisid_auth_header(page)
     payload = build_agent_turn_payload(
@@ -1962,6 +1984,7 @@ async def _download_turn_outputs(
     download_dir: Path,
     *,
     settings: Settings | None,
+    active_page: Page | None = None,
 ) -> tuple[Path, ...]:
     if not media_ids:
         return ()
@@ -1970,7 +1993,12 @@ async def _download_turn_outputs(
     paths: list[Path] = []
     for mid in media_ids:
         dl = await lumen_media.download_remote_media(
-            profile_dir, mid, project_id, out=target_dir, settings=settings
+            profile_dir,
+            mid,
+            project_id,
+            out=target_dir,
+            settings=settings,
+            active_page=active_page,
         )
         paths.append(dl.path)
     return tuple(paths)
@@ -1987,6 +2015,7 @@ async def _run_download_for_result(
     result: AgentSayResult,
     *,
     settings: Settings,
+    active_page: Page | None = None,
 ) -> AgentSayResult:
     if request.download_dir is None:
         return result
@@ -2001,6 +2030,7 @@ async def _run_download_for_result(
             target_ids,
             request.download_dir,
             settings=settings,
+            active_page=active_page,
         )
     except GFlowError as exc:
         exc.completed_media_ids = list(target_ids)
@@ -2049,6 +2079,10 @@ async def _say_with_open_client(
             uploaded_by_pos=uploaded_by_pos,
             uploaded_media_ids=uploaded_media_ids,
         )
+        if download_outputs and request.download_dir is not None:
+            result = await _run_download_for_result(
+                profile_dir, request, result, settings=settings, active_page=page
+            )
     finally:
         await _restore_panel_state(
             page,
@@ -2057,9 +2091,7 @@ async def _say_with_open_client(
         )
         if owns_page:
             client._checkin_page(page)  # noqa: SLF001  # pyright: ignore[reportPrivateUsage]
-    if not download_outputs:
-        return result
-    return await _run_download_for_result(profile_dir, request, result, settings=settings)
+    return result
 
 
 # This is made by Lumen.
@@ -2099,13 +2131,12 @@ async def say_agent(
         )
 
     async with FlowApiClient(profile_dir=profile_dir, settings=resolved_settings) as client:
-        result = await _say_with_open_client(
+        return await _say_with_open_client(
             client,
             profile_dir,
             request,
             classified_refs=classified_refs,
             settings=resolved_settings,
             active_page=active_page,
-            download_outputs=False,
+            download_outputs=True,
         )
-    return await _run_download_for_result(profile_dir, request, result, settings=resolved_settings)

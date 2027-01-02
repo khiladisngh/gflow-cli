@@ -1017,6 +1017,7 @@ async def download_remote_media(
     *,
     out: Path | None = None,
     settings: Settings | None = None,
+    active_page: Page | None = None,
 ) -> DownloadedMedia:
     """Download an image or video from ``flow.google.com`` via ``as29s`` (0 credits)."""
     resolved = settings or get_settings()
@@ -1037,6 +1038,8 @@ async def download_remote_media(
             body, target=target, content_type=ct, out=out, output_dir=resolved.output_dir
         )
 
+    if active_page is not None:
+        return await _page(active_page)
     return await _run_with_fallback(
         profile_dir,
         settings=resolved,
@@ -1055,6 +1058,7 @@ async def rename_remote_media(
     new_title: str,
     *,
     settings: Settings | None = None,
+    active_page: Page | None = None,
 ) -> MediaUpdateResult:
     """Rename a media item on ``flow.google.com`` via ``mYWVGd`` (0 credits)."""
     source_path = f"/project/{project_id}"
@@ -1071,6 +1075,8 @@ async def rename_remote_media(
             raw, expected_workflow_id=wf_id, fallback_media_id=resolved_mid, project_id=project_id
         )
 
+    if active_page is not None:
+        return await _exec(_make_page_caller(active_page))
     return await _run_with_fallback(
         profile_dir,
         settings=settings,

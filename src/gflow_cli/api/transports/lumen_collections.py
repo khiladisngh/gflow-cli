@@ -801,6 +801,7 @@ async def list_remote_collections(
     project_id: str,
     *,
     settings: Settings | None = None,
+    active_page: Page | None = None,
 ) -> list[RemoteCollection]:
     """List all collections in ``project_id`` from ``Zzl0ze`` (0 credits)."""
     source_path = f"/project/{project_id}"
@@ -814,6 +815,8 @@ async def list_remote_collections(
         )
         return parse_project_collections(project_id, raw)
 
+    if active_page is not None:
+        return await _exec(_make_page_caller(active_page))
     return await _run_with_fallback(
         profile_dir,
         settings=settings,
@@ -871,6 +874,7 @@ async def create_remote_collection(
     item_ids: Sequence[str] = (),
     parent_id: str | None = None,
     settings: Settings | None = None,
+    active_page: Page | None = None,
 ) -> RemoteCollection:
     """Create a collection via ``Uxbujd`` and optionally attach items via ``kVdhHf`` (0 credits)."""
     source_path = f"/project/{project_id}"
@@ -930,6 +934,8 @@ async def create_remote_collection(
             updated_at=created.updated_at,
         )
 
+    if active_page is not None:
+        return await _exec(_make_page_caller(active_page))
     return await _run_with_fallback(
         profile_dir,
         settings=settings,
@@ -1002,6 +1008,7 @@ async def add_items_to_collection(
     project_id: str,
     *,
     settings: Settings | None = None,
+    active_page: Page | None = None,
 ) -> CollectionMembershipResult:
     """Add or move one or more items into a collection via ``kVdhHf`` (0 credits)."""
     source_path = f"/project/{project_id}"
@@ -1041,6 +1048,8 @@ async def add_items_to_collection(
             scene_ids=tuple(scene_ids),
         )
 
+    if active_page is not None:
+        return await _exec(_make_page_caller(active_page))
     return await _run_with_fallback(
         profile_dir,
         settings=settings,

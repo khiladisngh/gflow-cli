@@ -1234,9 +1234,16 @@ async def test_say_agent_downloads_only_after_client_exit_releasing_profile_leas
     dl_file = tmp_path / "dl" / "sphere.jpg"
 
     async def _fake_download(
-        _profile_dir: Path, media_id: str, project_id: str, *, out: Path | None = None, settings: Settings | None = None
+        _profile_dir: Path,
+        media_id: str,
+        project_id: str,
+        *,
+        out: Path | None = None,
+        settings: Settings | None = None,
+        active_page: Any | None = None,
     ) -> Any:
-        assert not client_open, "download_remote_media must NOT run while FlowApiClient holds ProfileLease"
+        assert client_open, "download_remote_media should reuse the open FlowApiClient session"
+        assert active_page is page
         assert media_id == _MID_OUT
         assert project_id == _PID
         assert out == tmp_path / "dl"
@@ -1254,7 +1261,7 @@ async def test_say_agent_downloads_only_after_client_exit_releasing_profile_leas
     )
     res = await lumen_agent_chat.say_agent(tmp_path / "prof", req, settings=Settings())
     assert res.downloaded_paths == (dl_file,)
-    assert events == ["enter", "checkin", "exit", "download"]
+    assert events == ["enter", "download", "checkin", "exit"]
 
     # When caller already owns active_client, say_agent MUST NOT call download_remote_media inside the held lease.
     events.clear()
@@ -1516,3 +1523,99 @@ async def test_read_authoritative_turn_progressive_backoff_and_early_terminal_ex
     )
     assert res2 is not None
     assert sleeps == [5.0, 8.0, 12.0, 15.0, 15.0]
+
+
+@pytest.mark.asyncio
+async def test_ui_automation_disables_direct_httpx_in_lumen_wire_and_flow_wire(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from gflow_cli.api import flow_wire
+    from gflow_cli.api.transports import _lumen_wire
+
+    monkeypatch.setenv("GFLOW_CLI_TRANSPORT", "ui_automation")
+    assert _lumen_wire._direct_wire_disabled(Settings()) is True
+
+    direct_called = False
+    page_called = False
+
+    async def _direct_fn(_c: Any, _h: dict[str, str]) -> str:
+        nonlocal direct_called
+        direct_called = True
+        return "direct"
+
+    async def _page_fn(_p: Any) -> str:
+        nonlocal page_called
+        page_called = True
+        return "page"
+
+    class _FakeClient:
+        def __init__(self, **_kw: Any) -> None:
+            pass
+
+        async def __aenter__(self) -> _FakeClient:
+            return self
+
+        async def __aexit__(self, *_exc: object) -> None:
+            return None
+
+        async def _checkout_page(self) -> Any:
+            return object()
+
+        def _checkin_page(self, _p: Any) -> None:
+            return None
+
+    res = await _lumen_wire.run_with_fallback(
+        tmp_path,
+        settings=Settings(),
+        direct_fn=_direct_fn,
+        page_fn=_page_fn,
+        op_name="unit",
+        client_cls=_FakeClient,
+    )
+    assert res == "page"
+    assert direct_called is False
+    assert page_called is True
+
+    with pytest.raises(flow_wire.WireReadUnavailable) as exc_dl:
+        await _lumen_wire.direct_headers(tmp_path, settings=Settings())
+    assert exc_dl.value.reason is flow_wire.WireFallbackReason.UI_AUTOMATION
+
+    home = tmp_path / "gflow_home"
+    prof = home / "profiles" / "p1"
+    prof.mkdir(parents=True, exist_ok=True)
+    with pytest.raises(flow_wire.WireReadUnavailable) as exc_fw:
+        await flow_wire._execute_direct_rpc(
+            prof, "nzlxg", settings=Settings(home=home, transport="ui_automation")
+        )
+    assert exc_fw.value.reason is flow_wire.WireFallbackReason.UI_AUTOMATION
+
+
+@pytest.mark.asyncio
+async def test_warm_human_interaction_moves_mouse_or_respects_skip(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    moves: list[tuple[int, int]] = []
+    sleeps: list[float] = []
+
+    class _Mouse:
+        async def move(self, x: int, y: int, *, steps: int = 1) -> None:
+            assert 8 <= steps <= 14
+            moves.append((x, y))
+
+    class _Page:
+        mouse = _Mouse()
+
+    async def _fake_sleep(delay: float) -> None:
+        sleeps.append(delay)
+
+    monkeypatch.setattr(lumen_agent_chat.asyncio, "sleep", _fake_sleep)
+    monkeypatch.delenv("GFLOW_CLI_SKIP_HUMAN_WARMUP", raising=False)
+    await lumen_agent_chat._warm_human_interaction(_Page())  # type: ignore[arg-type]
+    assert 2 <= len(moves) <= 3
+    assert len(sleeps) == len(moves) + 1
+
+    moves.clear()
+    sleeps.clear()
+    monkeypatch.setenv("GFLOW_CLI_SKIP_HUMAN_WARMUP", "1")
+    await lumen_agent_chat._warm_human_interaction(_Page())  # type: ignore[arg-type]
+    assert moves == [] and sleeps == []

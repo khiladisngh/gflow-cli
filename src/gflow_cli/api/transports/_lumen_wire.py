@@ -11,6 +11,7 @@ double-write protection for non-idempotent mutations, and SSRF-/redirect-safe do
 
 from __future__ import annotations
 
+import os
 import re
 import secrets
 from collections.abc import Awaitable, Callable, Sequence
@@ -436,9 +437,22 @@ def decode_rpc_body(
 # ---------------------------------------------------------------------------
 
 
+def _direct_wire_disabled(settings: Settings | None = None) -> bool:
+    """True when `ui_automation` forbids direct Python `httpx` cookie-mixing calls."""
+    env_val = os.environ.get("GFLOW_CLI_TRANSPORT", "").strip().lower()
+    if env_val == "ui_automation":
+        return True
+    if env_val:
+        return False
+    resolved = settings or get_settings()
+    return str(getattr(resolved, "transport", None) or "").strip().lower() == "ui_automation"
+
+
 async def direct_headers(profile_dir: Path, *, settings: Settings | None = None) -> dict[str, str]:
     """Read profile cookies via upstream daemon-threaded reader and build HTTP headers."""
     resolved = settings or get_settings()
+    if _direct_wire_disabled(resolved):
+        raise WireReadUnavailable(WireFallbackReason.UI_AUTOMATION)
     if not resolved.wire_reads:
         raise WireReadUnavailable(WireFallbackReason.DISABLED)
     require_in_home(profile_dir)
@@ -604,21 +618,24 @@ async def run_with_fallback(
     timeout_s: float = RPC_TIMEOUT_S,
 ) -> _T:
     """Attempt direct HTTP first, falling back to a Playwright page on ``WireReadUnavailable``."""
-    try:
-        headers = (
-            await headers_fn(profile_dir)
-            if headers_fn is not None
-            else await direct_headers(profile_dir, settings=settings)
-        )
-        async with httpx.AsyncClient(
-            follow_redirects=False,
-            trust_env=False,
-            timeout=httpx.Timeout(timeout_s, connect=CONNECT_TIMEOUT_S),
-            cookies=CookieJar(policy=DefaultCookiePolicy(allowed_domains=[])),
-        ) as http_client:
-            return await direct_fn(http_client, headers)
-    except WireReadUnavailable as exc:
-        log.info(log_event, op=op_name, reason=exc.reason.value)
+    if not _direct_wire_disabled(settings):
+        try:
+            headers = (
+                await headers_fn(profile_dir)
+                if headers_fn is not None
+                else await direct_headers(profile_dir, settings=settings)
+            )
+            async with httpx.AsyncClient(
+                follow_redirects=False,
+                trust_env=False,
+                timeout=httpx.Timeout(timeout_s, connect=CONNECT_TIMEOUT_S),
+                cookies=CookieJar(policy=DefaultCookiePolicy(allowed_domains=[])),
+            ) as http_client:
+                return await direct_fn(http_client, headers)
+        except WireReadUnavailable as exc:
+            log.info(log_event, op=op_name, reason=exc.reason.value)
+    else:
+        log.info(log_event, op=op_name, reason="ui_automation_transport")
 
     factory = client_cls if client_cls is not None else FlowApiClient
     async with factory(profile_dir=profile_dir, settings=settings) as client:
@@ -805,4 +822,5 @@ __all__ = [
     "run_with_fallback",
     "strip_signed_urls",
     "upgrade_fife_image_url",
+    "_direct_wire_disabled",
 ]

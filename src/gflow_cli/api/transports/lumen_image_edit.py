@@ -24,6 +24,7 @@ import uuid
 from dataclasses import replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
+from urllib.parse import urlencode
 
 import httpx
 import structlog
@@ -185,6 +186,10 @@ async def _run_with_client_or_fallback(
     checked_out = transport_page is None
     page = transport_page if not checked_out else await active_client._checkout_page()  # noqa: SLF001
     try:
+        effective_settings = settings or getattr(active_client, "settings", None)
+        if _lumen_wire._direct_wire_disabled(effective_settings):
+            log.info("lumen.image.active_page_ui_automation", op=op_name)
+            return await page_fn(page)
         try:
             headers = await _session_headers(page, profile_dir)
             if "user-agent" not in headers:
@@ -585,36 +590,71 @@ async def _post_hidden_upload(
     mime = _UPLOAD_MIME.get(ext, "image/png")
     page, tokens = _client_mint_handles(client, project_id)
     attempt = SubmitAttempt(_UPLOAD_SPEC, profile_dir, tokens)
+    src = (
+        f"/project/{project_id}/edit/{workflow_id}"
+        if workflow_id
+        else f"/project/{project_id}"
+    )
     try:
-        async with _client(None) as hc, attempt:
-            shell = await _shell(hc, page, profile_dir)
-            tok = await attempt.mint()
-            body = build_hidden_maseq_body(
-                project_id=project_id,
-                recaptcha_token=tok,
-                at_token=shell.at,
-                image_bytes=image_bytes,
-                mime=mime,
-                display_name=display_name,
-                request_ids=(str(uuid.uuid4()).upper(), str(uuid.uuid4()).upper()),
-                workflow_id=workflow_id,
-                is_hidden=is_hidden,
-            )
-            headers = await _session_headers(page, profile_dir)
-            src = (
-                f"/project/{project_id}/edit/{workflow_id}"
-                if workflow_id
-                else f"/project/{project_id}"
-            )
-            resp = await attempt.send(
-                hc, _post_request(UPLOAD_IMAGE_RPC, src, shell, headers, body)
-            )
-            media_id = _first_uuid(resp.text)
-            if media_id is None:
-                raise WireFormatError(
-                    detail="direct maseQ upload returned no media id",
-                    route=f"batchexecute:{UPLOAD_IMAGE_RPC}",
+        if _lumen_wire._direct_wire_disabled(getattr(client, "settings", None)):
+            async with attempt:
+                at_tok, fsid, bl = await _lumen_wire.page_tokens(
+                    page, src, at_label="lumen.image.upload"
                 )
+                tok = await attempt.mint()
+                body = build_hidden_maseq_body(
+                    project_id=project_id,
+                    recaptcha_token=tok,
+                    at_token=at_tok,
+                    image_bytes=image_bytes,
+                    mime=mime,
+                    display_name=display_name,
+                    request_ids=(str(uuid.uuid4()).upper(), str(uuid.uuid4()).upper()),
+                    workflow_id=workflow_id,
+                    is_hidden=is_hidden,
+                )
+                url = _page_batchexecute_url(UPLOAD_IMAGE_RPC, src, fsid=fsid, bl=bl)
+                attempt.sent = True
+                res = cast(
+                    "dict[str, Any]",
+                    await page.evaluate(_lumen_wire.EVAL_FETCH_JS, {"url": url, "body": body}),
+                )
+                status = cast("int", res.get("status", 0))
+                text = cast("str", res.get("text", ""))
+                _lumen_wire.check_http_status(
+                    status, UPLOAD_IMAGE_RPC, text=text, is_write=True, direct=False
+                )
+                media_id = _first_uuid(text)
+                if media_id is None:
+                    raise WireFormatError(
+                        detail="page maseQ upload returned no media id",
+                        route=f"batchexecute:{UPLOAD_IMAGE_RPC}",
+                    )
+        else:
+            async with _client(None) as hc, attempt:
+                shell = await _shell(hc, page, profile_dir)
+                tok = await attempt.mint()
+                body = build_hidden_maseq_body(
+                    project_id=project_id,
+                    recaptcha_token=tok,
+                    at_token=shell.at,
+                    image_bytes=image_bytes,
+                    mime=mime,
+                    display_name=display_name,
+                    request_ids=(str(uuid.uuid4()).upper(), str(uuid.uuid4()).upper()),
+                    workflow_id=workflow_id,
+                    is_hidden=is_hidden,
+                )
+                headers = await _session_headers(page, profile_dir)
+                resp = await attempt.send(
+                    hc, _post_request(UPLOAD_IMAGE_RPC, src, shell, headers, body)
+                )
+                media_id = _first_uuid(resp.text)
+                if media_id is None:
+                    raise WireFormatError(
+                        detail="direct maseQ upload returned no media id",
+                        route=f"batchexecute:{UPLOAD_IMAGE_RPC}",
+                    )
     except DirectAttemptEnded as ended:
         if ended.error is not None:
             raise ended.error from ended
@@ -628,6 +668,23 @@ async def _post_hidden_upload(
             route=f"batchexecute:{UPLOAD_IMAGE_RPC}",
         ) from ended
     return ImageRef(name=media_id, display_name=display_name, in_project=True)
+
+
+def _page_batchexecute_url(
+    rpcid: str, source_path: str, *, fsid: str | None, bl: str | None
+) -> str:
+    params: dict[str, str] = {
+        "rpcids": rpcid,
+        "source-path": source_path,
+        "hl": "en",
+        "_reqid": str(100_000 + secrets.randbelow(899_999)),
+        "rt": "c",
+    }
+    if bl:
+        params["bl"] = bl
+    if fsid:
+        params["f.sid"] = fsid
+    return f"{_lumen_wire.BATCHEXECUTE_URL}?{urlencode(params)}"
 
 
 def _client_mint_handles(client: FlowApiClient, project_id: str) -> tuple[Any, Any]:
@@ -673,42 +730,89 @@ async def _send_studio_ogiz0b(
     )
 
     try:
-        async with _client(None) as hc, attempt:
-            shell = await _shell(hc, page, profile_dir)
-            tok = await attempt.mint()
-            body = build_ogiz0b_studio_body(
-                prompt=prompt,
-                model=wire_model,
-                project_id=project_id,
-                recaptcha_token=tok,
-                at_token=shell.at,
-                batch_id=str(uuid.uuid4()).upper(),
-                entry_seeds=seeds,
-                aspect=aspect,
-                base_media_id=base_media_id,
-                workflow_id=workflow_id,
-                references=references,
-                characters=characters,
-                thinking_level=thinking_level,
-                entry_request_ids=req_ids,
-            )
-            headers = await _session_headers(page, profile_dir)
-            resp = await attempt.send(
-                hc, _post_request(GENERATE_IMAGE_RPC, source_path, shell, headers, body)
-            )
-            errs = rpc_errors(resp.text)
-            if errs:
-                raise WireFormatError(
-                    detail=f"ogiZ0b returned error codes: {[e.code for e in errs]}",
-                    route=f"batchexecute:{GENERATE_IMAGE_RPC}",
+        if _lumen_wire._direct_wire_disabled(getattr(client, "settings", None)):
+            async with attempt:
+                at_tok, fsid, bl = await _lumen_wire.page_tokens(
+                    page, source_path, at_label="lumen.image.generate"
                 )
-            dummy_req = GenerateImageRequest(
-                prompt=prompt,
-                model=model,
-                aspect=aspect or Aspect.SQUARE,
-                count=count,
-            )
-            images = ogiz0b_reply_images(resp.text, dummy_req)
+                tok = await attempt.mint()
+                body = build_ogiz0b_studio_body(
+                    prompt=prompt,
+                    model=wire_model,
+                    project_id=project_id,
+                    recaptcha_token=tok,
+                    at_token=at_tok,
+                    batch_id=str(uuid.uuid4()).upper(),
+                    entry_seeds=seeds,
+                    aspect=aspect,
+                    base_media_id=base_media_id,
+                    workflow_id=workflow_id,
+                    references=references,
+                    characters=characters,
+                    thinking_level=thinking_level,
+                    entry_request_ids=req_ids,
+                )
+                url = _page_batchexecute_url(GENERATE_IMAGE_RPC, source_path, fsid=fsid, bl=bl)
+                attempt.sent = True
+                res = cast(
+                    "dict[str, Any]",
+                    await page.evaluate(_lumen_wire.EVAL_FETCH_JS, {"url": url, "body": body}),
+                )
+                status = cast("int", res.get("status", 0))
+                text = cast("str", res.get("text", ""))
+                _lumen_wire.check_http_status(
+                    status, GENERATE_IMAGE_RPC, text=text, is_write=True, direct=False
+                )
+                errs = rpc_errors(text)
+                if errs:
+                    raise WireFormatError(
+                        detail=f"ogiZ0b returned error codes: {[e.code for e in errs]}",
+                        route=f"batchexecute:{GENERATE_IMAGE_RPC}",
+                    )
+                dummy_req = GenerateImageRequest(
+                    prompt=prompt,
+                    model=model,
+                    aspect=aspect or Aspect.SQUARE,
+                    count=count,
+                )
+                images = ogiz0b_reply_images(text, dummy_req)
+        else:
+            async with _client(None) as hc, attempt:
+                shell = await _shell(hc, page, profile_dir)
+                tok = await attempt.mint()
+                body = build_ogiz0b_studio_body(
+                    prompt=prompt,
+                    model=wire_model,
+                    project_id=project_id,
+                    recaptcha_token=tok,
+                    at_token=shell.at,
+                    batch_id=str(uuid.uuid4()).upper(),
+                    entry_seeds=seeds,
+                    aspect=aspect,
+                    base_media_id=base_media_id,
+                    workflow_id=workflow_id,
+                    references=references,
+                    characters=characters,
+                    thinking_level=thinking_level,
+                    entry_request_ids=req_ids,
+                )
+                headers = await _session_headers(page, profile_dir)
+                resp = await attempt.send(
+                    hc, _post_request(GENERATE_IMAGE_RPC, source_path, shell, headers, body)
+                )
+                errs = rpc_errors(resp.text)
+                if errs:
+                    raise WireFormatError(
+                        detail=f"ogiZ0b returned error codes: {[e.code for e in errs]}",
+                        route=f"batchexecute:{GENERATE_IMAGE_RPC}",
+                    )
+                dummy_req = GenerateImageRequest(
+                    prompt=prompt,
+                    model=model,
+                    aspect=aspect or Aspect.SQUARE,
+                    count=count,
+                )
+                images = ogiz0b_reply_images(resp.text, dummy_req)
     except DirectAttemptEnded as ended:
         if ended.error is not None:
             raise ended.error from ended
@@ -1128,7 +1232,7 @@ async def _download_verified_output(
 ) -> Path | None:
     if out_dir is None and out_file is None:
         return None
-    if signed_url and _is_allowed_download_host(signed_url):
+    if signed_url and _is_allowed_download_host(signed_url) and not _lumen_wire._direct_wire_disabled(settings):
         async with httpx.AsyncClient(
             follow_redirects=False,
             trust_env=False,
