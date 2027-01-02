@@ -1619,3 +1619,63 @@ async def test_warm_human_interaction_moves_mouse_or_respects_skip(
     monkeypatch.setenv("GFLOW_CLI_SKIP_HUMAN_WARMUP", "1")
     await lumen_agent_chat._warm_human_interaction(_Page())  # type: ignore[arg-type]
     assert moves == [] and sleeps == []
+
+
+@pytest.mark.asyncio
+async def test_warm_human_interaction_focuses_composer_and_fails_open(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    events: list[str] = []
+
+    class _Mouse:
+        async def move(self, _x: float, _y: float, *, steps: int = 1) -> None:
+            events.append(f"move:{steps}")
+
+        async def wheel(self, _dx: float, dy: float) -> None:
+            events.append(f"wheel:{dy > 0}")
+
+        async def click(self, x: float, y: float) -> None:
+            events.append(f"click:{200 <= x <= 600}:{400 <= y <= 460}")
+
+    class _Composer:
+        async def wait_for(self, *, state: str, timeout: int) -> None:
+            events.append(f"wait:{state}:{timeout}")
+
+        async def bounding_box(self) -> dict[str, float]:
+            return {"x": 200.0, "y": 400.0, "width": 400.0, "height": 60.0}
+
+    class _Loc:
+        first = _Composer()
+
+    class _Page:
+        mouse = _Mouse()
+
+        def locator(self, _sel: str) -> _Loc:
+            return _Loc()
+
+    monkeypatch.setattr(lumen_agent_chat.asyncio, "sleep", AsyncMock(return_value=None))
+    monkeypatch.delenv("GFLOW_CLI_SKIP_HUMAN_WARMUP", raising=False)
+    meta = await lumen_agent_chat._warm_human_interaction(_Page())  # type: ignore[arg-type]
+    assert meta == {"warmed": True, "composer_focused": True}
+    assert events[0] == "wait:visible:8000"
+    assert "wheel:True" in events
+    assert "click:True:True" in events
+
+    # Fail-open when locator / bounding_box raises or returns None
+    class _BrokenLoc:
+        async def wait_for(self, **_kw: Any) -> None:
+            raise RuntimeError("detached")
+
+        async def bounding_box(self) -> None:
+            return None
+
+    class _BrokenPage:
+        mouse = _Mouse()
+
+        def locator(self, _sel: str) -> Any:
+            return _BrokenLoc()
+
+    events.clear()
+    meta2 = await lumen_agent_chat._warm_human_interaction(_BrokenPage())  # type: ignore[arg-type]
+    assert meta2 == {"warmed": True, "composer_focused": False}
+    assert not any(e.startswith("click:") for e in events)

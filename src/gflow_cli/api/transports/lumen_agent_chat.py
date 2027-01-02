@@ -77,6 +77,7 @@ from gflow_cli.errors import (
     RateLimitError,
     RecaptchaError,
     TransportTimeoutError,
+    WafRejectionError,
     WireFormatError,
 )
 
@@ -1680,23 +1681,73 @@ def _collect_download_media_ids(
     return ordered
 
 
-async def _warm_human_interaction(page: Page) -> None:
-    """Perform natural pointer movement and settle dwell before reCAPTCHA minting."""
+_WORKSPACE_COMPOSER_SELECTORS = (
+    'flow-creative-agent-prompt-box [contenteditable="true"], '
+    'flow-prompt-box [contenteditable="true"], '
+    '[contenteditable="true"]'
+)
+
+
+async def _wait_for_workspace_composer(page: Page, *, timeout_s: float = 8.0) -> Any | None:
+    """Wait briefly for Flow's editable composer to mount and become visible."""
+    locator_fn = getattr(page, "locator", None)
+    if not callable(locator_fn):
+        return None
+    try:
+        loc = locator_fn(_WORKSPACE_COMPOSER_SELECTORS)
+        comp = getattr(loc, "first", loc)
+        wait_fn = getattr(comp, "wait_for", None)
+        if not callable(wait_fn):
+            return None
+        await wait_fn(state="visible", timeout=int(timeout_s * 1000))
+        return comp
+    except Exception:  # noqa: BLE001 - best-effort hydration wait must never abort turn
+        return None
+
+
+async def _warm_human_interaction(page: Page) -> dict[str, Any]:
+    """Hydrate composer, move pointer, scroll gently, focus composer, and dwell before minting."""
+    meta: dict[str, Any] = {"warmed": False, "composer_focused": False}
     if os.environ.get("GFLOW_CLI_SKIP_HUMAN_WARMUP") == "1":
-        return
+        return meta
     mouse = getattr(page, "mouse", None)
     if mouse is None or not hasattr(mouse, "move"):
-        return
+        return meta
     try:
+        composer = await _wait_for_workspace_composer(page)
         moves = random.randint(2, 3)  # noqa: S311
         for _ in range(moves):
             x = random.randint(240, 1040)  # noqa: S311
             y = random.randint(160, 560)  # noqa: S311
             await mouse.move(x, y, steps=random.randint(8, 14))  # noqa: S311
             await asyncio.sleep(random.uniform(0.2, 0.45))  # noqa: S311
-        await asyncio.sleep(random.uniform(1.0, 2.0))  # noqa: S311
+        if hasattr(mouse, "wheel"):
+            try:
+                await mouse.wheel(0, random.randint(40, 140))  # noqa: S311
+            except Exception:  # noqa: BLE001
+                pass
+        if composer is not None and hasattr(mouse, "click"):
+            bbox_fn = getattr(composer, "bounding_box", None)
+            if callable(bbox_fn):
+                try:
+                    box = await bbox_fn()
+                    if (
+                        isinstance(box, dict)
+                        and float(box.get("width") or 0) > 4
+                        and float(box.get("height") or 0) > 4
+                    ):
+                        cx = float(box["x"]) + float(box["width"]) * random.uniform(0.3, 0.7)  # noqa: S311
+                        cy = float(box["y"]) + float(box["height"]) * random.uniform(0.35, 0.65)  # noqa: S311
+                        await mouse.move(cx, cy, steps=random.randint(8, 14))  # noqa: S311
+                        await mouse.click(cx, cy)
+                        meta["composer_focused"] = True
+                except Exception:  # noqa: BLE001
+                    pass
+        await asyncio.sleep(random.uniform(2.5, 4.5))  # noqa: S311
+        meta["warmed"] = True
     except Exception as exc:  # noqa: BLE001 - warmup must never fail a generation turn
         log.debug("lumen.agent_chat.human_warmup_skipped", error=type(exc).__name__)
+    return meta
 
 
 async def _mint_chat_token(page: Page) -> str:
@@ -1848,7 +1899,7 @@ async def _execute_turn_on_page(
     else:
         thread_id, turn_number = str(uuid.uuid4()), 1
 
-    await _warm_human_interaction(page)
+    warmup_meta = await _warm_human_interaction(page)
     recaptcha_token = await _mint_chat_token(page)
     auth_header = await _build_sapisid_auth_header(page)
     payload = build_agent_turn_payload(
@@ -1879,11 +1930,19 @@ async def _execute_turn_on_page(
         ),
     )
     stream_timed_out = bool(wc_raw.get("timedOut"))
-    if stream_timed_out:
-        _raise_for_sm_refusals(wc_raw)
-        dropped_stream = True
-    else:
-        dropped_stream = _raise_for_webchannel_failure(wc_raw, timeout_s=request.timeout_s)
+    try:
+        if stream_timed_out:
+            _raise_for_sm_refusals(wc_raw)
+            dropped_stream = True
+        else:
+            dropped_stream = _raise_for_webchannel_failure(wc_raw, timeout_s=request.timeout_s)
+    except WafRejectionError:
+        log.warning(
+            "lumen.agent_chat.waf_refusal",
+            composer_focused=bool(warmup_meta.get("composer_focused")),
+            nav_elapsed_s=round(time.monotonic() - started_at, 2),
+        )
+        raise
     elapsed_s = time.monotonic() - started_at
     remaining_s = max(0.0, request.timeout_s - elapsed_s)
     if stream_timed_out:
